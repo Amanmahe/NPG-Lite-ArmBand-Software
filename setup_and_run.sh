@@ -106,45 +106,18 @@ ensure_controller_deps() {
     fi
 }
 
-controller_menu() {
-    while true; do
-        clear
-        echo "================================================"
-        echo "  Gesture Controller - keyboard control"
-        echo "================================================"
+run_controller() {
+    # Option 4 opens the Qt window (controller_gui.py): players (1 or 2 bands),
+    # tap/hold, dry run, keys per gesture, accelerometer on/off, calibrate or
+    # reuse. Settings are remembered in controller_config.json.
+    ensure_controller_deps
+    echo "Opening the Gesture Controller window..."
+    if ! "$VENV_PY" controller_gui.py; then
         echo
-        echo "  Make sure your NPG Lite is TURNED ON and the ArmBand is on"
-        echo "  your forearm before you start. Calibration runs automatically."
-        echo
-        echo "  Gestures:  flexion -> LEFT      extension -> RIGHT"
-        echo "             arm UP   + pinch -> UP"
-        echo "             arm DOWN + pinch -> DOWN"
-        echo
-        echo "  1. TAP mode   - one gesture = one key press"
-        echo "                  (menus, browsing, turn-based games)"
-        echo "  2. HOLD mode  - key stays held down while you hold the gesture"
-        echo "                  (driving/racing games, continuous steering)"
-        echo "  3. TAP mode, DRY RUN - shows what it detects, sends NO key"
-        echo "                  presses. Use this first to test safely."
-        echo "  4. Back to main menu"
-        echo
-        read -rp "Type a number [1-4] and press Enter: " CMODE
-        case "$CMODE" in
-            1)  ensure_controller_deps
-                "$VENV_PY" gesture_controller.py --press_mode tap
-                echo; read -rp "Press Enter to continue..." _ ;;
-            2)  ensure_controller_deps
-                "$VENV_PY" gesture_controller.py --press_mode hold
-                echo; read -rp "Press Enter to continue..." _ ;;
-            3)  # No ensure_controller_deps here on purpose: --dry_run uses
-                # NullBackend and injects no keys, so the safe test mode must
-                # not depend on installing pynput/evdev (or on network access).
-                "$VENV_PY" gesture_controller.py --press_mode tap --dry_run
-                echo; read -rp "Press Enter to continue..." _ ;;
-            4)  return 0 ;;
-            *)  echo "Invalid choice - type 1, 2, 3 or 4 and press Enter."; sleep 1 ;;
-        esac
-    done
+        echo "The window could not open (no display?). Using the terminal setup instead."
+        "$VENV_PY" gesture_controller.py --setup
+    fi
+    echo; read -rp "Press Enter to continue..." _
 }
 
 while true; do
@@ -158,7 +131,7 @@ while true; do
     echo "  1. Record gesture data     (record_gesture.py)"
     echo "  2. Train gesture model     (train_gesture_model.py)"
     echo "  3. Run gesture UI server   (gesture_ui_server.py)"
-    echo "  4. Run gesture controller  (gesture_controller.py - tap / hold)"
+    echo "  4. Run gesture controller  (gesture_controller.py - keys, 1-2 players)"
     echo "  5. Exit"
     echo
     read -rp "Type a number [1-5] and press Enter: " CHOICE
@@ -166,7 +139,7 @@ while true; do
         1) "$VENV_PY" record_gesture.py; echo; read -rp "Press Enter to continue..." _ ;;
         2) "$VENV_PY" train_gesture_model.py; echo; read -rp "Press Enter to continue..." _ ;;
         3) "$VENV_PY" gesture_ui_server.py; echo; read -rp "Press Enter to continue..." _ ;;
-        4) controller_menu ;;
+        4) run_controller ;;
         5) exit 0 ;;
         *) echo "Invalid choice - type 1, 2, 3, 4 or 5 and press Enter."; sleep 1 ;;
     esac

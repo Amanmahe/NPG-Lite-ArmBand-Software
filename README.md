@@ -21,7 +21,7 @@ wrong place, not the software.
 7. [Option 1- Record gesture data](#option-1--record-gesture-data)
 8. [Option 2- Train gesture model](#option-2--train-gesture-model)
 9. [Option 3- Run gesture UI server](#option-3--run-gesture-ui-server)
-10. [Option 4- Run gesture controller (tap / hold)](#option-4--run-gesture-controller-tap--hold)
+10. [Option 4- Run gesture controller (keys, 1–2 players)](#option-4--run-gesture-controller-keys-12-players)
 11. [The gestures](#the-gestures)
 12. [Advanced: tuning flags](#advanced-tuning-flags)
 13. [Troubleshooting](#troubleshooting)
@@ -219,7 +219,7 @@ Once setup finishes you'll see this:
   1. Record gesture data     (record_gesture.py)
   2. Train gesture model     (train_gesture_model.py)
   3. Run gesture UI server   (gesture_ui_server.py)
-  4. Run gesture controller  (gesture_controller.py - tap / hold)
+  4. Run gesture controller  (gesture_controller.py - keys, 1-2 players)
   5. Exit
 
 Type a number [1-5] and press Enter:
@@ -350,59 +350,103 @@ Nothing is installed for this beyond the normal requirements.
 
 ---
 
-## Option 4- Run gesture controller (tap / hold)
+## Option 4- Run gesture controller (keys, 1–2 players)
 
-Turns your gestures into **real arrow-key presses**, so you can control games,
-presentations, video playback, or anything else that reads the keyboard.
+Turns your gestures into **real key presses**, so you can control games,
+presentations, video playback, or anything else that reads the keyboard. You
+pick which key each gesture presses, and **two people can play together**,
+each wearing their own band.
 
-**Board must be ON**, worn as described above.
+**Board must be ON**, worn as described above (both boards, for 2 players).
 
-Choosing **4** opens a submenu:
+### The Gesture Controller window
 
-```
-================================================
-  Gesture Controller - keyboard control
-================================================
+Choosing **4** opens a window. The left side is your settings and the right
+side shows what's happening once you press **Start**.
 
-  1. TAP mode   - one gesture = one key press
-                  (menus, browsing, turn-based games)
-  2. HOLD mode  - key stays held down while you hold the gesture
-                  (driving/racing games, continuous steering)
-  3. TAP mode, DRY RUN - shows what it detects, sends NO key
-                  presses. Use this first to test safely.
-  4. Back to main menu
+1. **Switch your band(s) on.** The window scans automatically when it opens.
+   Press **Scan for bands** to scan again.
+2. **Choose your settings** (see the table below). For each gesture, pick a
+   key from the list, or click **Press key…** and press the key you want.
+3. Press **Start**. The right side shows:
+   - big **calibration instructions** with a progress bar (who should move
+     and how, and a countdown before each step)
+   - a **live card per player**: the detected gesture, its confidence, arm
+     position, and the key being pressed or held
+   - the full **log** at the bottom
+4. Press **Stop** (or close the window) to stop. Every held key is released
+   and the bands are disconnected.
 
-Type a number [1-4] and press Enter:
-```
+Your settings are saved in `controller_config.json`, so next time you just
+press Start.
 
-Same rule as before: **type the number, press Enter.**
+No screen (e.g. over SSH)? The launcher falls back to a text version of the
+same setup (`python gesture_controller.py --setup`).
+
+What you can change:
+
+| Setting | Choices |
+|---|---|
+| **Players** | 1 or 2 (one band per player, see [Two players](#two-players)) |
+| **Press mode** | TAP, REPEAT or HOLD (see the table below). For REPEAT you also set **Repeat every** (100–2000 ms, default 250). |
+| **Dry run** | Full detection and readout, but **no keys pressed**. Use this first to test safely. |
+| **Use accelerometer** (per player) | On = arm UP + pinch and arm DOWN + pinch press two different keys (needs calibration). Off = pinch is just one key, and there's no calibration at all. |
+| **Calibrate every start** (per player, accelerometer on) | On = calibrate each time. Off = reuse the last calibration saved **for that band** (calibrates once if none is saved yet). The window shows when that calibration was saved. |
+| **Key for each gesture** (per player) | Arrows, A–Z, 0–9, Space, Enter, Tab, Esc, Backspace, Shift, Ctrl, Alt, PageUp/PageDown, Home/End, F1–F12, or *(nothing)* to turn that gesture off |
 
 ### Which mode do I want?
 
 | Mode | What it does | Good for |
 |---|---|---|
 | **TAP** | One gesture = **one** keystroke. Held ~60 ms, then released. You must return to rest before the same key can fire again. | Menus, slideshows, browsing, page navigation, turn-based games, anything where one action per gesture is right. |
+| **REPEAT** | While you hold the gesture the key is pressed, released, pressed again… every *Repeat every* ms (default 250). Relax and it stops straight away. | Scrolling through lists, moving step by step in a grid/menu, rapid fire, anything where holding should keep "clicking". |
 | **HOLD** | The key stays **physically down** for as long as you hold the gesture, and lifts when you relax. | Driving/racing games and anything reading key *state* every frame. A 60 ms tap gives a racing game a single frame of steering- useless. Hold mode is what makes steering actually work. |
 | **DRY RUN** | Full detection, on-screen readout, **no keystrokes sent at all**. | **Start here.** Confirms detection works without stray key presses landing in whatever window has focus. |
 
-### The gesture → key mapping
+### The default gesture → key mapping
 
-| Your gesture | Key pressed |
-|---|---|
-| **Flexion** (curl wrist in) | **Left arrow** |
-| **Extension** (bend wrist back) | **Right arrow** |
-| Arm held **UP** + **pinch** | **Up arrow** |
-| Arm held **DOWN** + **pinch** | **Down arrow** |
-| Arm at **rest** + pinch | nothing (deliberately) |
+| Your gesture | Player 1 | Player 2 |
+|---|---|---|
+| **Flexion** (curl wrist in) | Left arrow | `A` |
+| **Extension** (bend wrist back) | Right arrow | `D` |
+| Arm held **UP** + **pinch** | Down arrow | `S` |
+| Arm held **DOWN** + **pinch** | Up arrow | `W` |
+| Arm at **rest** + pinch | nothing (deliberately) | nothing |
+| **Pinch** (accelerometer OFF) | Space | `F` |
 
-Up/Down need **two things at once**: your arm in the up or down *position*
-(read from the accelerometer) **and** a pinch as the trigger. A pinch with
-your arm at rest fires nothing- that's what stops accidental presses.
+Change any of these in the setup screen.
 
-### Calibration runs automatically
+With the accelerometer on, the up/down keys need **two things at once**: your
+arm in the up or down *position* (read from the accelerometer) **and** a pinch
+as the trigger. A pinch with your arm at rest fires nothing- that's what
+stops accidental presses.
 
-As soon as the board connects, the controller walks you through a 3-step
-calibration so it knows what *your* up, down, and rest positions are:
+### Two players
+
+Set **Players** to `2`, switch on **both** bands, and have each person wear
+one. Both bands run through the **same model**, but each one is handled
+separately: its own gesture detection, its own calibration, its own keys. So
+two people can play one game, each with their own controls.
+
+- Pick **which band each player wears** in the *Band* dropdowns. The window
+  remembers the pairing for next time.
+- Not sure which band is which? Start it, flex one arm, and see which
+  player's card reacts. If it's the wrong way round, Stop, swap the two
+  *Band* choices, and Start again.
+- Calibration runs **one player at a time**. It tells you whose turn it is,
+  and the other player should keep still. No keys are pressed until
+  everyone is ready.
+- Give the two players **different keys** (the defaults already are). The
+  window warns you if both players use the same key or the same band.
+- Each player gets their own live card, side by side.
+
+### Calibration
+
+If a player has the accelerometer on, the controller walks them through a
+3-step calibration as soon as the board connects, so it knows what *their*
+up, down, and rest positions are. (If they chose to reuse a saved
+calibration, this step is skipped. With the accelerometer off, there's no
+calibration at all.)
 
 ```
 CALIBRATION SEQUENCE STARTING
@@ -430,10 +474,12 @@ whole time. It does warn you about this:
   arm has read UP for 8s+ without returning to REST ... recalibrate.
 ```
 
-If you see that, press `Ctrl+C` and start option 4 again.
+If you see that, press **Stop**, make sure that player has *Calibrate every
+start* ticked, and press **Start** again.
 
 You should also **recalibrate** if you move the band, change chairs/posture,
-or the up/down direction feels inverted.
+or the up/down direction feels inverted. A saved calibration only stays good
+while the band sits in the same place on the same arm.
 
 ### The live status line
 
@@ -458,12 +504,13 @@ can't repeat within **500 ms** unless you return to rest first.
 
 ### Using it with a game
 
-1. Run **dry run (3)** first. Confirm the gestures you want are detected
-   cleanly.
-2. `Ctrl+C`, then start **tap (1)** or **hold (2)**.
+1. Do a **dry run** first (tick *Dry run*). Confirm the gestures you want
+   are detected cleanly.
+2. Press **Stop**, untick *Dry run*, pick TAP, REPEAT or HOLD, and press **Start**.
 3. **Click on the game window** so it has keyboard focus- keystrokes go to
    whatever window is focused, not to the terminal.
-4. Play. `Ctrl+C` in the terminal (or Alt-Tab back to it) to stop.
+4. Play. Alt-Tab back to the Gesture Controller window and press **Stop**
+   when you're done.
 
 On exit the controller **releases every key it was holding**, even if you
 `Ctrl+C` mid-hold, so you won't be left with a key stuck down.
@@ -749,6 +796,8 @@ pip install evdev             # Linux only, optional but better
 python record_gesture.py
 python train_gesture_model.py
 python gesture_ui_server.py
+python controller_gui.py                   # the window (same as menu option 4)
+python gesture_controller.py --setup       # same setup, as text in the terminal
 python gesture_controller.py --press_mode tap
 python gesture_controller.py --press_mode hold
 python gesture_controller.py --press_mode tap --dry_run
@@ -771,7 +820,10 @@ Skip steps 1–4. Reopen a terminal in the project folder, activate the venv
 | `train_gesture_model.py` | Reads the recorded CSVs and trains a gesture classifier, saving the result into `gesture_model/`. |
 | `model_architectures.py` | Defines the CNN / LSTM / CNN-LSTM network structures. You don't run this directly- the training script imports it. |
 | `gesture_ui_server.py` | Connects live, runs the model in real time, and shows the recognised gesture in a browser dashboard. Presses no keys. |
-| `gesture_controller.py` | Connects live and turns gestures into real arrow-key presses (tap or hold mode), with automatic up/down/rest calibration. |
+| `gesture_controller.py` | Connects live and turns gestures into real key presses (tap or hold mode). `--setup` lets you choose keys, accelerometer on/off, calibrate or reuse, and 1 or 2 players (two bands, same model). |
+| `controller_gui.py` | The Gesture Controller window (option 4): settings on the left, live calibration / gestures / keys on the right. Runs `gesture_controller.py` for you. |
+| `controller_settings.py` | Key list and settings-file code shared by the window and the controller. |
+| `controller_config.json` | Created by the setup screen: your controller settings, which band each player uses, and saved calibrations. Delete it to reset. |
 | `gesture_model/` | The trained model files. Ships with a pretrained model so options 3 and 4 work immediately; training overwrites it. |
 | `training_data/` | Where `record_gesture.py` saves CSVs and `dataset_index.json`. |
 | `requirements.txt` | The package list, used by the setup scripts and the manual `pip install -r` step. |

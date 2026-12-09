@@ -216,3 +216,6 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Gesture controller settings (keys, players, saved calibrations)
+controller_config.json

@@ -101,7 +101,7 @@ echo.
 echo   1. Record gesture data     (record_gesture.py)
 echo   2. Train gesture model     (train_gesture_model.py)
 echo   3. Run gesture UI server   (gesture_ui_server.py)
-echo   4. Run gesture controller  (gesture_controller.py - tap / hold)
+echo   4. Run gesture controller  (gesture_controller.py - keys, 1-2 players)
 echo   5. Exit
 echo.
 set /p CHOICE="Type a number [1-5] and press Enter: "
@@ -134,60 +134,20 @@ echo.
 pause
 goto menu
 
-REM ---- Gesture controller submenu: tap vs hold ----
+REM ---- Gesture controller: opens the Qt window controller_gui.py (players, keys,
+REM ---- accelerometer on/off, calibrate or reuse). Saved in controller_config.json
 :controller_menu
-cls
-echo ================================================
-echo   Gesture Controller - keyboard control
-echo ================================================
-echo.
-echo   Make sure your NPG Lite is TURNED ON and the ArmBand is on
-echo   your forearm before you start. Calibration runs automatically.
-echo.
-echo   Gestures:  flexion -^> LEFT       extension -^> RIGHT
-echo              arm UP   + pinch -^> UP
-echo              arm DOWN + pinch -^> DOWN
-echo.
-echo   1. TAP mode   - one gesture = one key press
-echo                   (menus, browsing, turn-based games)
-echo   2. HOLD mode  - key stays held down while you hold the gesture
-echo                   (driving/racing games, continuous steering)
-echo   3. TAP mode, DRY RUN - shows what it detects, sends NO key
-echo                   presses. Use this first to test safely.
-echo   4. Back to main menu
-echo.
-set /p CMODE="Type a number [1-4] and press Enter: "
-
-if "%CMODE%"=="1" goto ctrl_tap
-if "%CMODE%"=="2" goto ctrl_hold
-if "%CMODE%"=="3" goto ctrl_dry
-if "%CMODE%"=="4" goto menu
-
-echo Invalid choice - type 1, 2, 3 or 4 and press Enter.
-pause
-goto controller_menu
-
-:ctrl_tap
 call :ensure_ctrl_deps
-"%VENV_PY%" gesture_controller.py --press_mode tap
+echo Opening the Gesture Controller window...
+"%VENV_PY%" controller_gui.py
+if errorlevel 1 (
+    echo.
+    echo The window could not open. Using the terminal setup instead.
+    "%VENV_PY%" gesture_controller.py --setup
+)
 echo.
 pause
-goto controller_menu
-
-:ctrl_hold
-call :ensure_ctrl_deps
-"%VENV_PY%" gesture_controller.py --press_mode hold
-echo.
-pause
-goto controller_menu
-
-:ctrl_dry
-REM No :ensure_ctrl_deps here on purpose: --dry_run uses NullBackend and injects
-REM no keys, so the safe test mode must not depend on installing pynput.
-"%VENV_PY%" gesture_controller.py --press_mode tap --dry_run
-echo.
-pause
-goto controller_menu
+goto menu
 
 REM ---- gesture_controller.py needs pynput to press keys on Windows ----
 :ensure_ctrl_deps

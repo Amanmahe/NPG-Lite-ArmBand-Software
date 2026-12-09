@@ -2,19 +2,24 @@
 gesture_controller.py
 ----------------------
 BLE + Notch/EMG filter + sliding-window + trained-model pipeline that
-detects gestures and maps them to button presses:
-- Flexion -> Left button press
-- Extension -> Right button press
-- Pinch + Moving Up -> Up button press (requires significant movement)
-- Pinch + Moving Down -> Down button press (requires significant movement)
+detects gestures and maps them to key presses. Default keys:
+- Flexion -> Left
+- Extension -> Right
+- Arm UP + pinch -> Down,  Arm DOWN + pinch -> Up   (accelerometer on)
+- Pinch -> Space                                     (accelerometer off)
 
 Features:
-- 300ms debounce time between button presses
+- --setup: a setup screen to choose the key for each gesture, accelerometer
+  on/off, calibrate every start or reuse the saved calibration, tap/hold, dry
+  run, and 1 or 2 players. Saved in controller_config.json.
+- 2 players: two bands, each run through the SAME model independently, each
+  with its own keys - two people can play one game.
+- 300ms debounce time between button presses (tap mode)
 - 3-step calibration (UP -> DOWN -> REST) with 2-second countdown
-- Strict movement detection
 
 Usage:
-    python gesture_controller.py --model_dir gesture_model
+    python gesture_controller.py --setup     # setup screen (launcher option 4)
+    python gesture_controller.py             # 1 player, arrow keys, calibrate
 """
 
 import argparse
@@ -25,6 +30,7 @@ import platform
 import queue
 import shutil
 import subprocess
+import sys
 import threading
 import time
 from collections import deque
@@ -33,6 +39,14 @@ import numpy as np
 from bleak import BleakScanner, BleakClient
 import tensorflow as tf
 from tensorflow import keras
+
+from controller_settings import (
+    ACCEL_ACTIONS, ACTION_LABELS, CONFIG_FILE, DEFAULT_KEYMAP, DEFAULT_REPEAT_MS,
+    REPEAT_MS_RANGE,
+    KEY_HELP, KEY_TABLE, NO_ACCEL_ACTIONS,
+    _key_text, default_player, device_name_matches, key_conflicts,
+    load_config, normalize_key, player_actions, save_config,
+)
 
 # Keyboard injection is handled by the pluggable backends below. Availability is
 # probed and reported at startup by build_key_backend(), not here -- an import
@@ -45,7 +59,6 @@ from tensorflow import keras
 DATA_CHAR_UUID = "beb5483e-36e1-4688-b7f5-ea07361b26a8"
 CONTROL_CHAR_UUID = "0000ff01-0000-1000-8000-00805f9b34fb"
 IMU_CHAR_UUID = "5a153fa9-7be0-400c-8ef8-d84502b31c4d"
-DEVICE_NAME_PREFIX = "NPG-Lite-band"
 SAMPLES_PER_PACKET = 20
 IMU_SAMPLE_LEN = 7
 
@@ -73,6 +86,22 @@ BLE_SHUTDOWN_TIMEOUT_S = 12.0
 # class name here that the loaded model does not have is ignored (see
 # parse_class_thresholds), never a startup error.
 DEFAULT_CLASS_THRESHOLDS = "flexion=0.90,extension=0.90,pinch=0.90,rest=0.90"
+
+# --gui: run under controller_gui.py. Progress goes out as "@@{json}" lines the
+# window parses instead of \r-redrawn terminal lines, and "stop" on stdin ends
+# the run cleanly (keys released, bands disconnected) on every OS.
+GUI_MODE = False
+_emit_lock = threading.Lock()
+
+
+def emit(ev, **fields):
+    """One machine-readable event line for the Qt window. No-op in a terminal."""
+    if not GUI_MODE:
+        return
+    fields["ev"] = ev
+    line = "@@" + json.dumps(fields)
+    with _emit_lock:
+        print(line, flush=True)
 
 # ==============================
 # Filters
@@ -178,14 +207,12 @@ class EXGFilter:
 #      directly. uinput injects at kernel level, so it is indistinguishable from a
 #      real keyboard to X11, Wayland and raw-evdev readers alike.
 
-BUTTONS = ("left", "right", "up", "down")
-
-
 class NullBackend:
     name = "none (logging only)"
 
-    def __init__(self, hold_s=0.0):
+    def __init__(self, hold_s=0.0, keys=()):
         self.hold_s = hold_s
+        self.keys = tuple(keys)
 
     def key_down(self, button):
         pass
@@ -208,13 +235,14 @@ class UinputBackend:
 
     name = "uinput (evdev, kernel-level)"
 
-    def __init__(self, hold_s):
+    def __init__(self, hold_s, keys):
         from evdev import UInput, ecodes as e
         self._e = e
         self.hold_s = hold_s
-        self._map = {"left": e.KEY_LEFT, "right": e.KEY_RIGHT,
-                     "up": e.KEY_UP, "down": e.KEY_DOWN}
-        caps = {e.EV_KEY: list(self._map.values())}
+        self.keys = tuple(keys)
+        # uinput devices must declare every key they will ever emit up front.
+        self._map = {k: getattr(e, KEY_TABLE[k][0]) for k in self.keys}
+        caps = {e.EV_KEY: sorted(set(self._map.values()))}
         self._ui = UInput(caps, name="npg-lite-gesture-keyboard", version=1)
         # The compositor/X server has to enumerate the new device before it will
         # accept events from it. Writes issued during this window are silently
@@ -244,12 +272,15 @@ class UinputBackend:
 class PynputBackend:
     name = "pynput (XTest on Linux / Quartz on macOS)"
 
-    def __init__(self, hold_s):
+    def __init__(self, hold_s, keys):
         from pynput.keyboard import Key, Controller
         self.hold_s = hold_s
+        self.keys = tuple(keys)
         self._kb = Controller()
-        self._map = {"left": Key.left, "right": Key.right,
-                     "up": Key.up, "down": Key.down}
+        self._map = {}
+        for k in self.keys:
+            attr = KEY_TABLE[k][1]
+            self._map[k] = getattr(Key, attr) if attr else k
 
     def key_down(self, button):
         self._kb.press(self._map[button])
@@ -272,16 +303,17 @@ class XdotoolBackend:
 
     name = "xdotool (subprocess, slow)"
 
-    def __init__(self, hold_s):
+    def __init__(self, hold_s, keys):
         self.hold_s = hold_s
+        self.keys = tuple(keys)
         if not shutil.which("xdotool"):
             raise RuntimeError("xdotool not installed")
 
     def key_down(self, button):
-        subprocess.run(["xdotool", "keydown", button], check=False)
+        subprocess.run(["xdotool", "keydown", KEY_TABLE[button][2]], check=False)
 
     def key_up(self, button):
-        subprocess.run(["xdotool", "keyup", button], check=False)
+        subprocess.run(["xdotool", "keyup", KEY_TABLE[button][2]], check=False)
 
     def tap(self, button):
         self.key_down(button)
@@ -299,7 +331,7 @@ def release_all(backend):
     this is called on shutdown regardless of what we think is held. key_up on a
     key that is already up is harmless.
     """
-    for b in BUTTONS:
+    for b in getattr(backend, "keys", ()):
         try:
             backend.key_up(b)
         except Exception:
@@ -318,8 +350,9 @@ def describe_session():
     return " ".join(bits)
 
 
-def build_key_backend(choice, hold_s):
-    """Returns (backend, notes). 'auto' prefers uinput on Linux, then pynput."""
+def build_key_backend(choice, hold_s, keys):
+    """Returns (backend, notes). 'auto' prefers uinput on Linux, then pynput.
+    `keys` is every canonical key name any player can send."""
     notes = []
     is_linux = platform.system() == "Linux"
     wayland = bool(os.environ.get("WAYLAND_DISPLAY")) or \
@@ -342,9 +375,9 @@ def build_key_backend(choice, hold_s):
                     raise RuntimeError("/dev/uinput missing (try: sudo modprobe uinput)")
                 if not os.access("/dev/uinput", os.W_OK):
                     raise RuntimeError("/dev/uinput not writable by this user")
-                return UinputBackend(hold_s), notes
+                return UinputBackend(hold_s, keys), notes
             if want == "pynput":
-                b = PynputBackend(hold_s)
+                b = PynputBackend(hold_s, keys)
                 if is_linux and wayland:
                     notes.append("[WARN] Wayland session + pynput: XTest injection does "
                                  "NOT reach Wayland-native apps. Presses will be "
@@ -352,14 +385,14 @@ def build_key_backend(choice, hold_s):
                                  "Use --key_backend uinput.")
                 return b, notes
             if want == "xdotool":
-                return XdotoolBackend(hold_s), notes
+                return XdotoolBackend(hold_s, keys), notes
             if want == "none":
-                return NullBackend(hold_s), notes
+                return NullBackend(hold_s, keys), notes
         except Exception as ex:
             notes.append(f" {want}: unavailable ({ex})")
 
     notes.append(" falling back to logging only")
-    return NullBackend(hold_s), notes
+    return NullBackend(hold_s, keys), notes
 
 
 def parse_class_thresholds(spec, classes, default, strict=True):
@@ -394,7 +427,7 @@ def parse_class_thresholds(spec, classes, default, strict=True):
     return out
 
 
-def key_thread_main(state, backend, q, press_mode="tap", watchdog_s=0.4,
+def key_thread_main(states, backend, q, press_mode="tap", watchdog_s=0.4,
                     poll_s=0.005):
     """Owns the keyboard. Two modes.
 
@@ -408,13 +441,19 @@ def key_thread_main(state, backend, q, press_mode="tap", watchdog_s=0.4,
 
     Either way the send happens off the inference thread, so a blocking backend
     never stalls prediction.
+
+    Serves every player. Tap-mode queue items are (state, key). In hold mode the
+    keys that should be down are the UNION over players, so two players mapped
+    to the same key cannot lift it out from under each other.
     """
-    held = None
+    run = states[0]               # all players share one running flag
+    multi = len(states) > 1
+    held = set()
     try:
-        while state.running:
-            if press_mode == "tap":
+        while run.running:
+            if press_mode in ("tap", "repeat"):
                 try:
-                    button = q.get(timeout=0.2)
+                    who, button = q.get(timeout=0.2)
                 except queue.Empty:
                     continue
                 t0 = time.perf_counter()
@@ -423,52 +462,67 @@ def key_thread_main(state, backend, q, press_mode="tap", watchdog_s=0.4,
                 except Exception as ex:
                     print(f"\r\033[K[ERROR] key send failed ({button}): {ex}")
                     continue
-                state.key_ms = (time.perf_counter() - t0) * 1000.0
-                print(f"\r\033[K[KEY] {button.upper():5s} tap "
+                who.key_ms = (time.perf_counter() - t0) * 1000.0
+                emit("key", player=who.label, key=button, kind="tap")
+                tag = f"{who.label} " if multi else ""
+                print(f"\r\033[K[KEY] {tag}{button.upper():5s} tap "
                       f"[{backend.name.split()[0]}, hold {backend.hold_s*1000:.0f}ms, "
-                      f"took {state.key_ms:.1f}ms]"
-                      + (f" dropped:{state.dropped_keys}" if state.dropped_keys else ""))
+                      f"took {who.key_ms:.1f}ms]"
+                      + (f" dropped:{who.dropped_keys}" if who.dropped_keys else ""))
                 continue
 
             # ---- hold mode ----
-            desired = state.desired_button
-
-            # Watchdog. If predictions stop arriving -- BLE dropout, model thread
-            # wedged, laptop suspended -- a held key would stay down forever. Any
-            # stall longer than watchdog_s releases.
-            last = state.last_pred_time
-            if desired is not None and last and (time.time() - last) > watchdog_s:
-                desired = None
-                if held is not None:
-                    print(f"\r\033[K[WARN] no prediction for {watchdog_s*1000:.0f}ms "
-                          f"-- releasing {held.upper()} (watchdog)")
+            now = time.time()
+            desired = set()
+            chosen = {}
+            for st in states:
+                k = st.desired_button
+                # Watchdog. If predictions stop arriving -- BLE dropout, model
+                # thread wedged, laptop suspended -- a held key would stay down
+                # forever. Any stall longer than watchdog_s releases.
+                last = st.last_pred_time
+                if k is not None and last and (now - last) > watchdog_s:
+                    if k in held:
+                        print(f"\r\033[K[WARN] {st.label}: no prediction for "
+                              f"{watchdog_s*1000:.0f}ms -- releasing {k.upper()} "
+                              "(watchdog)")
+                    k = None
+                chosen[st] = k
+                if k is not None:
+                    desired.add(k)
 
             if desired != held:
                 t0 = time.perf_counter()
                 try:
-                    if held is not None:
-                        backend.key_up(held)
-                    if desired is not None:
-                        backend.key_down(desired)
+                    for k in held - desired:
+                        backend.key_up(k)
+                    for k in desired - held:
+                        backend.key_down(k)
                 except Exception as ex:
                     print(f"\r\033[K[ERROR] key state change failed: {ex}")
                     time.sleep(poll_s)
                     continue
-                state.key_ms = (time.perf_counter() - t0) * 1000.0
-                if desired is not None:
-                    print(f"\r\033[KDOWN {desired.upper():5s} DOWN (holding)")
-                else:
-                    print(f"\r\033[KUP {held.upper():5s} UP")
+                key_ms = (time.perf_counter() - t0) * 1000.0
+                for st in states:
+                    st.key_ms = key_ms
+                for k in sorted(held - desired):
+                    print(f"\r\033[KUP {k.upper():5s} UP")
+                for k in sorted(desired - held):
+                    who = [st.label for st in states if chosen[st] == k]
+                    tag = f" [{'+'.join(who)}]" if multi else ""
+                    print(f"\r\033[KDOWN {k.upper():5s} DOWN (holding){tag}")
                 held = desired
-                state.held_button = held
+            for st in states:
+                st.held_button = chosen.get(st)
             time.sleep(poll_s)
     finally:
-        if held is not None:
+        for k in held:
             try:
-                backend.key_up(held)
+                backend.key_up(k)
             except Exception:
                 pass
-        state.held_button = None
+        for st in states:
+            st.held_button = None
         release_all(backend)
         backend.close()
 
@@ -479,28 +533,86 @@ def key_thread_main(state, backend, q, press_mode="tap", watchdog_s=0.4,
 DEFAULT_CHANNELS_PER_DEVICE = 3
 
 
-def device_name_matches(name):
-    """True if `name` is one of our bands.
+def scan_bands(timeout=6.0):
+    """Blocking scan, run on the main thread BEFORE any worker starts, so the
+    device prompts below are not interleaved with live status output."""
+    print(f"[SCAN] Scanning for NPG-Lite bands ({timeout:.0f}s)...")
+    devices = asyncio.run(BleakScanner.discover(timeout=timeout))
+    found = [d for d in devices if device_name_matches(d.name)]
+    return sorted(found, key=lambda d: d.address.upper())
 
-    Matched case-insensitively on purpose: the firmware advertises
-    'NPG-Lite-band-3CH:...' (lowercase b) and casing has flipped between
-    firmware builds, which is what silently produced "no devices found" in the
-    other scripts.
 
-    The prefix still ends at '-band' deliberately: it must NOT match other
-    NPG-Lite boards such as 'NPG-Lite-6CH:...', because
-    DEFAULT_CHANNELS_PER_DEVICE above is hardcoded to the band's channel count
-    rather than parsed from the advertised name.
-    """
-    return bool(name) and name.lower().startswith(DEVICE_NAME_PREFIX.lower())
+def _pick_one(found, prompt, default_addr=None):
+    """Ask for one of `found` by number. Enter picks default_addr if offered."""
+    default_idx = None
+    for i, d in enumerate(found, 1):
+        mark = ""
+        if default_addr and d.address == default_addr:
+            default_idx = i
+            mark = "   <- last used"
+        print(f"  {i}) {d.name}  ({d.address}){mark}")
+    hint = f" (Enter = {default_idx})" if default_idx else ""
+    while True:
+        choice = input(f"{prompt} [1-{len(found)}]{hint}: ").strip()
+        if not choice and default_idx:
+            return found[default_idx - 1]
+        if choice.isdigit() and 1 <= int(choice) <= len(found):
+            return found[int(choice) - 1]
+        print("Invalid choice - type one of the numbers shown above and press Enter.")
 
-def resolve_all_known_devices(found):
-    found_sorted = sorted(found, key=lambda d: d.address.upper())
-    resolved = []
-    for i, d in enumerate(found_sorted):
-        role = f"dev{i + 1}"
-        resolved.append((d, role, DEFAULT_CHANNELS_PER_DEVICE))
-    return resolved
+
+def assign_bands(found, n_players, saved_addrs):
+    """Returns a list of BLE addresses, one per player.
+
+    saved_addrs: the addresses players used last time (may contain None), so a
+    returning pair of players is not asked again unless they want to swap."""
+    if len(found) < n_players:
+        raise SystemExit(
+            f"[ERROR] {n_players} players need {n_players} bands switched on, but "
+            f"only {len(found)} was found. Power on every band, keep them close "
+            "to the computer, close any other app connected to them, and retry.")
+
+    if n_players == 1:
+        if len(found) == 1:
+            d = found[0]
+            print(f"[OK] Using band {d.name} ({d.address})")
+            return [d.address]
+        print(f"\nFound {len(found)} NPG-Lite bands:")
+        d = _pick_one(found, "Which band should be used?", saved_addrs[0])
+        print(f"[OK] Using band {d.name} ({d.address})\n")
+        return [d.address]
+
+    by_addr = {d.address: d for d in found}
+    if (len(saved_addrs) >= 2 and saved_addrs[0] in by_addr
+            and saved_addrs[1] in by_addr and saved_addrs[0] != saved_addrs[1]):
+        p1, p2 = saved_addrs[0], saved_addrs[1]
+        while True:
+            print("\nBands from last time:")
+            print(f"  Player 1 -> {by_addr[p1].name}  ({p1})")
+            print(f"  Player 2 -> {by_addr[p2].name}  ({p2})")
+            c = input("Enter = keep, s = swap players, c = choose again: ").strip().lower()
+            if c == "":
+                return [p1, p2]
+            if c == "s":
+                p1, p2 = p2, p1
+                continue
+            if c == "c":
+                break
+            print("Type nothing, s or c, then press Enter.")
+
+    print(f"\nFound {len(found)} NPG-Lite bands:")
+    d1 = _pick_one(found, "Which band is PLAYER 1 wearing?",
+                   saved_addrs[0] if saved_addrs else None)
+    rest = [d for d in found if d.address != d1.address]
+    if len(rest) == 1:
+        d2 = rest[0]
+        print(f"Player 2 gets the other band: {d2.name} ({d2.address})")
+    else:
+        d2 = _pick_one(rest, "Which band is PLAYER 2 wearing?",
+                       saved_addrs[1] if len(saved_addrs) > 1 else None)
+    print("Tip: not sure which band is which? Flex one arm once it starts - the "
+          "status line shows P1 or P2 reacting. Restart and swap if it's wrong.\n")
+    return [d1.address, d2.address]
 
 
 def s_up(st, exit=False):
@@ -518,7 +630,24 @@ def s_dn(st, exit=False):
 # Gesture Controller State
 # ==============================
 class ControllerState:
-    def __init__(self, num_channels, window_size, stride, classes, threshold):
+    """Everything for ONE band / ONE player. With two players there are two of
+    these, sharing a running flag (run_flag) and the arming event."""
+
+    def __init__(self, num_channels, window_size, stride, classes, threshold,
+                 label="P1", run_flag=None):
+        self.label = label
+        # Shared between players: Ctrl+C or a failure in one stops everything.
+        if run_flag is None:
+            run_flag = threading.Event()
+            run_flag.set()
+        self._run = run_flag
+        # Key presses are only sent once EVERY player is ready, so player 2
+        # cannot fire keys while player 1 is still calibrating.
+        self.armed = threading.Event()
+        self.address = None            # BLE address of this player's band
+        self.keymap = dict(DEFAULT_KEYMAP)   # action -> key name or None
+        self.use_accel = True          # False: pinch = one key, no calibration
+        self.calib_values = None       # {"up","down","rest"} medians, for saving
         self.lock = threading.Lock()
         self.num_channels = num_channels
         self.window_size = window_size
@@ -534,7 +663,6 @@ class ControllerState:
         self.probs = None
         self.pred_class = "rest"
         self.top_prob = 0.0
-        self.running = True
         self.status_msg = "connecting..."
         
         # Calibration state
@@ -625,7 +753,18 @@ class ControllerState:
         self.held_button = None        # what IS down (key thread writes; display only)
         self.last_pred_time = 0.0      # watchdog feed
         self.hold_votes = 3            # votes needed to KEEP holding (see below)
-    
+
+    @property
+    def running(self):
+        return self._run.is_set()
+
+    @running.setter
+    def running(self, value):
+        if value:
+            self._run.set()
+        else:
+            self._run.clear()
+
     def set_button_callback(self, callback):
         """Set callback function for button presses"""
         self.button_callback = callback
@@ -669,7 +808,7 @@ class ControllerState:
         self.countdown_start_time = time.time()
         
         print("\n" + "="*60)
-        print("[CAL] CALIBRATION SEQUENCE STARTING")
+        print(f"[CAL] CALIBRATION SEQUENCE STARTING - {self.label}")
         print("="*60)
         print("\nYou will be guided through 3 steps:")
         print(" 1 UP position")
@@ -702,6 +841,13 @@ class ControllerState:
             if remaining > 0:
                 phase_name, _, _ = self.get_calibration_phase_info()
                 # Show countdown
+                if GUI_MODE:
+                    _, instruction, detail = self.get_calibration_phase_info()
+                    emit("cal", player=self.label, phase=phase_name,
+                         text=instruction, detail=detail,
+                         countdown=round(remaining, 1), progress=0.0,
+                         step=self.calibration_step + 1)
+                    return False
                 countdown_dots = "." * int((2 - remaining) * 5)  # Create animation effect
                 print(f"\r[TIME] Get ready for {phase_name}: {remaining:.1f}s {countdown_dots}", end="")
                 return False
@@ -732,7 +878,13 @@ class ControllerState:
         self.collected_samples += 1
         
         # Show progress every 5 samples
-        if self.collected_samples % 5 == 0 or self.collected_samples == self.samples_needed:
+        if GUI_MODE:
+            _, instruction, detail = self.get_calibration_phase_info()
+            emit("cal", player=self.label, phase=phase_name, text=instruction,
+                 detail=detail, countdown=None,
+                 progress=round(self.collected_samples / self.samples_needed, 3),
+                 step=self.calibration_step + 1)
+        elif self.collected_samples % 5 == 0 or self.collected_samples == self.samples_needed:
             progress = int((self.collected_samples / self.samples_needed) * 100)
             bar_length = 20
             filled = int((progress / 100) * bar_length)
@@ -786,7 +938,18 @@ class ControllerState:
         up_sd = float(np.std(self.calibration_data["up"]))
         down_sd = float(np.std(self.calibration_data["down"]))
         rest_sd = float(np.std(self.calibration_data["rest"]))
-        
+        return self.apply_calibration(up_mean, down_mean, self.rest_mean,
+                                      (up_sd, down_sd, rest_sd))
+
+    def apply_calibration(self, up_mean, down_mean, rest_mean, sds=None,
+                          source="measured"):
+        """Derive every threshold from the three pose medians. Used both right
+        after calibrating and when reusing a calibration saved for this band.
+        `sds` (spread of each pose) is only known for a fresh calibration."""
+        self.rest_mean = float(rest_mean)
+        self.calib_values = {"up": float(up_mean), "down": float(down_mean),
+                             "rest": float(rest_mean)}
+
         # Calculate thresholds (midpoint between means)
         self.up_threshold = (up_mean + self.rest_mean) / 2
         self.down_threshold = (down_mean + self.rest_mean) / 2
@@ -811,14 +974,19 @@ class ControllerState:
         self.status_msg = "Calibrated successfully!"
         
         print("\n" + "="*50)
-        print("[OK] CALIBRATION COMPLETE!")
+        if source == "saved":
+            print(f"[OK] {self.label}: USING SAVED CALIBRATION for this band")
+        else:
+            print(f"[OK] {self.label}: CALIBRATION COMPLETE!")
         print("="*50)
         print(f" UP mean: {up_mean:.2f}")
         print(f" REST mean: {self.rest_mean:.2f}")
         print(f" DOWN mean: {down_mean:.2f}")
         print(f" Range: {movement_range:.0f} | 'up' is "
               f"{'increasing' if self.up_is_positive else 'decreasing'} accel_y")
-        print(f" spread (std): up {up_sd:.0f} rest {rest_sd:.0f} down {down_sd:.0f}")
+        if sds is not None:
+            up_sd, down_sd, rest_sd = sds
+            print(f" spread (std): up {up_sd:.0f} rest {rest_sd:.0f} down {down_sd:.0f}")
         print(f" up span {self.up_span:.0f} | down span {self.down_span:.0f}")
         if self.pinch_mode == "position":
             print(f" UP when accel passes {self.rest_mean + s_up(self):.0f} "
@@ -838,19 +1006,15 @@ class ControllerState:
                   "overlaps an extreme -- pinch will fire that direction while idle.")
             print(" Recalibrate, holding REST in the exact pose you actually "
                   "play in.")
-        if min(self.up_span, self.down_span) < 3 * max(up_sd, down_sd, rest_sd):
+        if sds is not None and \
+                min(self.up_span, self.down_span) < 3 * max(sds):
             print("[WARN] WARNING: poses are barely separated relative to how much "
                   "you wobbled. Hold each position still, or move further.")
         if min(self.up_span, self.down_span) < 500:
             print("[WARN] WARNING: one span is tiny -- up/down will be unreliable.")
-        print("\n[GAME] System ready for gesture control!")
-        print(f"[TIME] {self.debounce_time_ms}ms debounce time between button presses")
-        if self.pinch_mode == "position":
-            print("[NOTE] Hold the arm UP or DOWN, then PINCH to fire that direction.")
-            print(" Pinching at REST does nothing.")
-        else:
-            print("[NOTE] Remember: Up/Down buttons require PINCH + MOVEMENT together!")
-        print("\nPress Ctrl+C to stop\n")
+        if source == "saved":
+            print("[NOTE] If up/down feels wrong (band moved, new posture), restart "
+                  "and choose to calibrate.")
         return True
     
     def _update_movement(self, current_accel):
@@ -974,29 +1138,26 @@ class ControllerState:
         if not self.calibrated:
             return None
 
-        movement = self.get_movement()          # read-only, no side effects
-
+        keys = self.keymap
         if current_gesture == "pinch":
+            if not self.use_accel:
+                # Accelerometer off: pinch is just one more key.
+                return keys.get("pinch")
             if self.pinch_mode == "position":
-                # Where the arm IS decides the direction; the pinch is the trigger.
+                # Where the arm IS decides the key; the pinch is the trigger.
                 # pos_state is hysteretic, so it does not chatter at the boundary.
-                pos = self.get_position()
-                if pos == "up":
-                    return "down"
-                elif pos == "down":
-                    return "up"
-                return None
-            # velocity mode: the pinch must coincide with actual motion
-            if movement == "up":
-                return "down"
-            elif movement == "down":
-                return "up"
+                where = self.get_position()
+            else:
+                # velocity mode: the pinch must coincide with actual motion
+                where = self.get_movement()     # read-only, no side effects
+            if where == "up":
+                return keys.get("pinch_up")
+            if where == "down":
+                return keys.get("pinch_down")
             return None
 
-        if current_gesture == "flexion":
-            return "left"
-        if current_gesture == "extension":
-            return "right"
+        if current_gesture in ("flexion", "extension"):
+            return keys.get(current_gesture)
         return None
 
     def update_accel(self, accel_y):
@@ -1020,195 +1181,150 @@ class ControllerState:
 # ==============================
 # BLE handling
 # ==============================
-def ble_thread_main(state):
+def ble_thread_main(states):
+    """Connects every player's band (state.address) and feeds each band's
+    samples into ITS OWN state only. Each band is a complete 6-channel input
+    (3 EMG + its own 3 accel), so both players run the same model independently.
+    """
+    run_flag = states[0]          # shared running flag
+
     def fail(msg):
         """Single place where a BLE problem becomes visible to the rest of the app.
         Previously an exception anywhere in run() escaped asyncio.run() inside this
         daemon thread: the thread died, state.running stayed True, status_msg stayed
         'connecting...', and the main loop printed 'Waiting for accelerometer
         data...' forever with no error and no exit."""
-        state.status_msg = f"ERROR: {msg}"
-        state.running = False
+        for st in states:
+            st.status_msg = f"ERROR: {msg}"
+        run_flag.running = False
         print(f"\r\033[K[ERROR] BLE: {msg}")
+        emit("error", msg=f"Bluetooth: {msg}")
+
+    def make_imu_handler(st, latest_accel, accel_lock):
+        def handle_imu_notify(_, data: bytearray):
+            if len(data) == 0 or len(data) % IMU_SAMPLE_LEN != 0:
+                return
+            n_samples = len(data) // IMU_SAMPLE_LEN
+            offset = (n_samples - 1) * IMU_SAMPLE_LEN
+            ax = int.from_bytes(data[offset + 1:offset + 3], "big", signed=True)
+            ay = int.from_bytes(data[offset + 3:offset + 5], "big", signed=True)
+            az = int.from_bytes(data[offset + 5:offset + 7], "big", signed=True)
+            with accel_lock:
+                latest_accel[0] = ax
+                latest_accel[1] = ay
+                latest_accel[2] = az
+            st.update_accel(ay)
+        return handle_imu_notify
+
+    def make_handler(st, channels, notch_filters, emg_filters,
+                     latest_accel, accel_lock):
+        expected_len = SAMPLES_PER_PACKET * (1 + channels * 2)
+
+        def handle_notify(_, data: bytearray):
+            if len(data) != expected_len:
+                return
+            with accel_lock:
+                accel_now = latest_accel.copy()
+            emit = False
+            offset = 0
+            for _ in range(SAMPLES_PER_PACKET):
+                sample = np.empty(channels + 3, dtype=np.float32)
+                for ch in range(channels):
+                    raw_val = (data[offset + 1 + ch * 2] << 8) | data[offset + 2 + ch * 2]
+                    notched = notch_filters[ch].process(raw_val, NOTCH_TYPE)
+                    sample[ch] = emg_filters[ch].process(notched, 4)
+                sample[channels:] = accel_now
+                offset += 1 + channels * 2
+                with st.lock:
+                    st.sample_buffer.append(sample)
+                    st.new_since_last_window += 1
+                    if (len(st.sample_buffer) == st.window_size
+                            and st.new_since_last_window >= st.infer_stride):
+                        st.ready_window = np.array(st.sample_buffer, dtype=np.float32)
+                        st.new_since_last_window = 0
+                        emit = True
+            # The gesture/button check runs in the model thread, once per new
+            # prediction, not here per sample.
+            if emit:
+                st.window_ready.set()
+        return handle_notify
 
     async def run():
-        state.status_msg = f"scanning for {DEVICE_NAME_PREFIX}*..."
-        print("[SCAN] Scanning for NPG-Lite devices...")
-        devices = await BleakScanner.discover(timeout=6)
-        found = [d for d in devices if device_name_matches(d.name)]
-        if not found:
-            state.status_msg = "ERROR: no NPG-Lite device found"
-            state.running = False
-            print("[ERROR] ERROR: No NPG-Lite device found. Make sure your device is powered on and in range.")
-            return
-        
-        print(f"[OK] Found {len(found)} device(s): {[d.name for d in found]}")
-        resolved = resolve_all_known_devices(found)
-        if not resolved:
-            fail("could not resolve any discovered devices")
-            return
-
-        total_emg_channels = sum(ch for _, _, ch in resolved)
-        total_channels = total_emg_channels + 3 * len(resolved)
-        if total_channels != state.num_channels:
-            roles_found = [role for _, role, _ in resolved]
-            fail(f"connected devices {roles_found} provide {total_emg_channels}ch EMG "
-                 f"+ {3 * len(resolved)}ch accel = {total_channels}ch total, but the "
-                 f"model expects {state.num_channels}ch. Discovery accepts every board "
-                 f"whose name starts with '{DEVICE_NAME_PREFIX}', so a second powered-on "
-                 f"band doubles the channel count - power the extra board off and re-run.")
-            return
-        
-        role_order = [role for _, role, _ in resolved]
-        
-        # Build filters
-        per_device_filters = {}
-        for _, role, channels in resolved:
-            notch_filters, emg_filters = [], []
-            for _ in range(channels):
-                nf = NotchFilter()
-                nf.set_sampling_rate(state.sampling_rate)
-                notch_filters.append(nf)
-                ef = EXGFilter()
-                ef.set_bits(ADC_BITS, state.sampling_rate)
-                emg_filters.append(ef)
-            per_device_filters[role] = {"notch": notch_filters, "emg": emg_filters}
-        
-        device_queues = {role: deque() for role in role_order}
-        queue_lock = threading.Lock()
-        
-        # Accel state
-        latest_accel = {role: np.zeros(3, dtype=np.float32) for role in role_order}
-        accel_lock = threading.Lock()
-        
-        def make_imu_handler(role):
-            def handle_imu_notify(_, data: bytearray):
-                if len(data) == 0 or len(data) % IMU_SAMPLE_LEN != 0:
-                    return
-                n_samples = len(data) // IMU_SAMPLE_LEN
-                offset = (n_samples - 1) * IMU_SAMPLE_LEN
-                ax = int.from_bytes(data[offset + 1:offset + 3], "big", signed=True)
-                ay = int.from_bytes(data[offset + 3:offset + 5], "big", signed=True)
-                az = int.from_bytes(data[offset + 5:offset + 7], "big", signed=True)
-                with accel_lock:
-                    latest_accel[role][0] = ax
-                    latest_accel[role][1] = ay
-                    latest_accel[role][2] = az
-                    # Update state with accelerometer Y value from first device
-                    if role == role_order[0]:
-                        state.update_accel(ay)
-            return handle_imu_notify
-        
-        def make_handler(role, channels, notch_filters, emg_filters):
-            def handle_notify(_, data: bytearray):
-                expected_len = SAMPLES_PER_PACKET * (1 + channels * 2)
-                if len(data) != expected_len:
-                    return
-                offset = 0
-                for _ in range(SAMPLES_PER_PACKET):
-                    sample = np.empty(channels, dtype=np.float32)
-                    for ch in range(channels):
-                        raw_val = (data[offset + 1 + ch * 2] << 8) | data[offset + 2 + ch * 2]
-                        notched = notch_filters[ch].process(raw_val, NOTCH_TYPE)
-                        filtered = emg_filters[ch].process(notched, 4)
-                        sample[ch] = filtered
-                    offset += 1 + channels * 2
-                    with queue_lock:
-                        device_queues[role].append(sample)
-            return handle_notify
-        
+        channels = DEFAULT_CHANNELS_PER_DEVICE
         # `clients` is appended to as soon as each connect succeeds, and the
         # whole block below sits inside one try/finally, so a failure partway
         # through a multi-board connect still tears down the boards that DID
         # come up instead of leaving them connected and streaming.
         clients = []
         try:
-            for dev, role, channels in resolved:
-                state.status_msg = f"connecting to {role} ({dev.address})..."
-                print(f"[LINK] Connecting to {role} ({dev.address})...")
-                client = BleakClient(dev.address)
+            for st in states:
+                notch_filters, emg_filters = [], []
+                for _ in range(channels):
+                    nf = NotchFilter()
+                    nf.set_sampling_rate(st.sampling_rate)
+                    notch_filters.append(nf)
+                    ef = EXGFilter()
+                    ef.set_bits(ADC_BITS, st.sampling_rate)
+                    emg_filters.append(ef)
+                latest_accel = np.zeros(3, dtype=np.float32)
+                accel_lock = threading.Lock()
+
+                st.status_msg = f"connecting ({st.address})..."
+                print(f"[LINK] {st.label}: connecting to {st.address}...")
+                emit("stage", text=f"Connecting to {st.label}'s band...")
+                client = BleakClient(st.address)
+                # Registered BEFORE connect() so a timeout still gets cleaned up.
+                clients.append((st, client))
                 try:
                     await asyncio.wait_for(client.connect(), timeout=15.0)
                 except asyncio.TimeoutError:
-                    fail(f"timed out connecting to {role} ({dev.address}) after 15s")
+                    fail(f"timed out connecting to {st.label} ({st.address}) after 15s")
                     return
                 except Exception as ex:
-                    fail(f"could not connect to {role} ({dev.address}): {ex}")
+                    fail(f"could not connect to {st.label} ({st.address}): {ex}")
                     return
-                clients.append(client)
-                filters = per_device_filters[role]
                 try:
                     await client.start_notify(
                         DATA_CHAR_UUID,
-                        make_handler(role, channels, filters["notch"], filters["emg"]),
-                    )
+                        make_handler(st, channels, notch_filters, emg_filters,
+                                     latest_accel, accel_lock))
                 except Exception as ex:
-                    fail(f"could not subscribe to EMG data on {role}: {ex}")
+                    fail(f"could not subscribe to EMG data on {st.label}: {ex}")
                     return
                 try:
-                    await client.start_notify(IMU_CHAR_UUID, make_imu_handler(role))
-                    print(f"[IMU] IMU notifications started for {role}")
+                    await client.start_notify(
+                        IMU_CHAR_UUID, make_imu_handler(st, latest_accel, accel_lock))
+                    print(f"[IMU] IMU notifications started for {st.label}")
                 except Exception as e:
-                    print(f"[WARN] (warning) IMU characteristic not available for {role} ({e})")
-            state.status_msg = f"connected: {'+'.join(role_order)}"
-            print(f"[OK] Connected to {len(clients)} device(s): {role_order}")
+                    print(f"[WARN] (warning) IMU characteristic not available for "
+                          f"{st.label} ({e})")
+            print(f"[OK] Connected to {len(clients)} band(s)")
 
             try:
                 await asyncio.gather(*(c.write_gatt_char(CONTROL_CHAR_UUID, b"STOP", response=True)
-                                       for c in clients))
+                                       for _, c in clients))
                 await asyncio.sleep(0.1)
                 await asyncio.gather(*(c.write_gatt_char(CONTROL_CHAR_UUID, b"START", response=True)
-                                       for c in clients))
+                                       for _, c in clients))
             except Exception as ex:
                 fail(f"could not start streaming: {ex}")
                 return
-            state.status_msg = f"streaming: {'+'.join(role_order)}"
-            print("[DATA] Streaming started. Ready for calibration and gestures!\n")
+            for st in states:
+                st.status_msg = "streaming"
+            emit("stage", text="Connected - streaming")
+            print("[DATA] Streaming started.\n")
 
-            await stream_loop(clients, resolved, role_order, device_queues,
-                              queue_lock, latest_accel, accel_lock)
-        finally:
-            await shutdown(clients)
-
-    async def stream_loop(clients, resolved, role_order, device_queues,
-                          queue_lock, latest_accel, accel_lock):
-        last_link_check = time.time()
-        while state.running:
-            # A dropped device leaves its queue permanently empty, so the
-            # all-queues-non-empty condition below never fires and this loop
-            # spins forever producing no windows. Poll the link instead.
-            if time.time() - last_link_check > 1.0:
-                last_link_check = time.time()
-                for c, (_, role, _) in zip(clients, resolved):
+            # Samples are pushed straight from the notify handlers, so all this
+            # loop does is notice a dropped link (which would otherwise just
+            # freeze that player's predictions with no error).
+            while run_flag.running:
+                await asyncio.sleep(0.25)
+                for st, c in clients:
                     if not c.is_connected:
-                        fail(f"device {role} disconnected while streaming")
+                        fail(f"{st.label}'s band disconnected while streaming")
                         return
-
-            merged_sample = None
-            with queue_lock:
-                if all(device_queues[r] for r in role_order):
-                    parts = [device_queues[r].popleft() for r in role_order]
-                    with accel_lock:
-                        accel_parts = [latest_accel[r].copy() for r in role_order]
-                    merged_sample = np.concatenate(parts + accel_parts)
-            
-            if merged_sample is None:
-                await asyncio.sleep(0.001)
-                continue
-            
-            emit = False
-            with state.lock:
-                state.sample_buffer.append(merged_sample)
-                state.new_since_last_window += 1
-                if (len(state.sample_buffer) == state.window_size
-                        and state.new_since_last_window >= state.infer_stride):
-                    state.ready_window = np.array(state.sample_buffer, dtype=np.float32)
-                    state.new_since_last_window = 0
-                    emit = True
-            if emit:
-                state.window_ready.set()
-            # NOTE: the gesture/button check used to live here, running ~500x/sec.
-            # It now runs in the model thread, once per new prediction.
+        finally:
+            await shutdown([c for _, c in clients])
 
     async def shutdown(clients):
         """Best-effort teardown, individually timed out per step. This used to
@@ -1227,7 +1343,6 @@ def ble_thread_main(state):
             await attempt(c.stop_notify(IMU_CHAR_UUID))
             await attempt(c.disconnect())
 
-    
     try:
         asyncio.run(run())
     except Exception as ex:
@@ -1259,12 +1374,16 @@ class FastPredictor:
             return self._model((w - self._mean) / self._std, training=False)
 
         self._graph = _graph
+        # One model serves every player. Inference is ~4 ms, so serialising
+        # the calls costs nothing and avoids relying on concurrent-call safety.
+        self._lock = threading.Lock()
         # trace now, at startup, not on the first gesture
         self._graph(tf.zeros([1, window_size, num_channels], tf.float32))
 
     def __call__(self, window):
         x = tf.convert_to_tensor(window[np.newaxis, ...], dtype=tf.float32)
-        return self._graph(x)[0].numpy()
+        with self._lock:
+            return self._graph(x)[0].numpy()
 
 
 def model_thread_main(state, predictor, threshold, votes_needed=2):
@@ -1290,7 +1409,8 @@ def model_thread_main(state, predictor, threshold, votes_needed=2):
             # freezes on the last prediction forever, with no error anywhere.
             consecutive_errors += 1
             state.status_msg = f"ERROR: inference failed ({ex})"
-            print(f"\r\033[K[ERROR] inference failed ({consecutive_errors}): {ex}")
+            print(f"\r\033[K[ERROR] {state.label}: inference failed "
+                  f"({consecutive_errors}): {ex}")
             if consecutive_errors >= 5:
                 print("[ERROR] inference failed 5x in a row -- stopping.")
                 state.running = False
@@ -1335,8 +1455,9 @@ def model_thread_main(state, predictor, threshold, votes_needed=2):
 
         state.last_pred_time = time.time()   # feeds the hold-mode watchdog
 
-        # button check: once per prediction (~20/sec), not per sample (~500/sec)
-        if state.calibrated:
+        # button check: once per prediction (~20/sec), not per sample (~500/sec).
+        # Nothing fires until every player is calibrated (state.armed).
+        if state.calibrated and state.armed.is_set():
             with state.accel_lock:
                 accel_val = state.current_accel_y
 
@@ -1356,6 +1477,129 @@ def model_thread_main(state, predictor, threshold, votes_needed=2):
                 if button and not state.is_blocked(voted) and state.is_debounced(button):
                     state.button_callback(button)
                     state.record_button_press(button, voted)
+
+
+# ==============================
+# Terminal setup screen (--setup). The Qt window is controller_gui.py.
+# ==============================
+def print_settings(cfg):
+    print()
+    print("=" * 56)
+    print("  Gesture Controller - settings")
+    print("=" * 56)
+    print(f"  Players     : {cfg['players']}"
+          + ("   (one band each, same model)" if cfg["players"] == 2 else ""))
+    print("  Press mode  : " + {
+        "hold": "HOLD   - key stays down while you hold the gesture",
+        "repeat": f"REPEAT - tapped every {cfg['repeat_ms']} ms while you hold the gesture",
+    }.get(cfg["press_mode"], "TAP    - one gesture = one key press"))
+    print("  Send keys   : " + ("NO - dry run, only shows what it detects"
+                                if cfg["dry_run"] else "yes"))
+    for i in range(cfg["players"]):
+        p = cfg["player_settings"][i]
+        print()
+        print(f"  Player {i + 1}")
+        if p["use_accel"]:
+            saved = p["address"] in cfg["calibrations"] if p["address"] else False
+            print("    Accelerometer : ON  (arm position picks the pinch key)")
+            if p["calibrate"]:
+                print("    Calibration   : calibrate every start")
+            else:
+                print("    Calibration   : reuse saved"
+                      + ("" if saved else "  (none saved yet - will calibrate once)"))
+        else:
+            print("    Accelerometer : OFF (pinch is one key, no calibration)")
+        for a in player_actions(p):
+            print(f"    {ACTION_LABELS[a]:28s} -> {_key_text(p['keys'].get(a))}")
+    clash = key_conflicts(cfg)
+    if clash:
+        print()
+        print(f"  [WARN] both players use: {', '.join(sorted(k.upper() for k in clash))}")
+    print("=" * 56)
+
+
+def ask(prompt, default):
+    ans = input(f"{prompt} [{default}]: ").strip()
+    return ans if ans else str(default)
+
+
+def ask_yes_no(prompt, default):
+    d = "y" if default else "n"
+    while True:
+        ans = ask(f"{prompt} (y/n)", d).lower()
+        if ans in ("y", "yes"):
+            return True
+        if ans in ("n", "no"):
+            return False
+        print("  Type y or n and press Enter.")
+
+
+def ask_key(prompt, default):
+    while True:
+        ans = ask(prompt, default if default else "none")
+        try:
+            return normalize_key(ans)
+        except ValueError:
+            print(f"  Unknown key '{ans}'. Use one of: {KEY_HELP}")
+
+
+def edit_settings(cfg):
+    print("\nPress Enter to keep the value shown in [brackets].\n")
+    while True:
+        n = ask("How many players / bands? (1 or 2)", cfg["players"])
+        if n in ("1", "2"):
+            cfg["players"] = int(n)
+            break
+        print("  Type 1 or 2.")
+    while True:
+        m = ask("Press mode: t = TAP (one press)  r = REPEAT (press again and "
+                "again while held)  h = HOLD (key stays down)",
+                cfg["press_mode"][0]).lower()
+        if m in ("t", "tap", "r", "repeat", "h", "hold"):
+            cfg["press_mode"] = {"t": "tap", "r": "repeat", "h": "hold"}[m[0]]
+            break
+        print("  Type t, r or h.")
+    if cfg["press_mode"] == "repeat":
+        lo, hi = REPEAT_MS_RANGE
+        while True:
+            v = ask(f"Repeat every how many ms? ({lo}-{hi}, smaller = faster)",
+                    cfg["repeat_ms"])
+            if v.isdigit() and lo <= int(v) <= hi:
+                cfg["repeat_ms"] = int(v)
+                break
+            print(f"  Type a number from {lo} to {hi}.")
+    cfg["dry_run"] = not ask_yes_no("Send real key presses? (n = dry run, test safely)",
+                                    not cfg["dry_run"])
+
+    for i in range(cfg["players"]):
+        p = cfg["player_settings"][i]
+        print(f"\n--- Player {i + 1} ---")
+        p["use_accel"] = ask_yes_no(
+            "Use the accelerometer? (y = arm UP/DOWN + pinch give two keys, "
+            "n = pinch is one key)", p["use_accel"])
+        if p["use_accel"]:
+            p["calibrate"] = ask_yes_no(
+                "Calibrate at every start? (n = reuse the last calibration "
+                "saved for this band)", p["calibrate"])
+        print(f"  Keys: {KEY_HELP}")
+        for a in player_actions(p):
+            p["keys"][a] = ask_key(f"  Key for {ACTION_LABELS[a]}", p["keys"].get(a))
+
+
+def run_setup(cfg, path):
+    """The setup screen. Returns the config to run with, or None to quit."""
+    while True:
+        print_settings(cfg)
+        c = input("Enter = START   e = change settings   q = quit : ").strip().lower()
+        if c == "":
+            return cfg
+        if c in ("q", "quit", "exit"):
+            return None
+        if c in ("e", "edit", "c", "change"):
+            edit_settings(cfg)
+            save_config(cfg, path)
+            continue
+        print("Type nothing (just Enter), e or q.")
 
 
 # ==============================
@@ -1408,8 +1652,10 @@ def main():
                    help="how to inject keystrokes. auto = uinput, then pynput, then "
                         "xdotool on Linux; pynput elsewhere. uinput is kernel-level "
                         "and works on X11, Wayland and for raw-evdev readers.")
-    ap.add_argument("--press_mode", choices=["tap", "hold"], default="tap",
+    ap.add_argument("--press_mode", choices=["tap", "repeat", "hold"], default="tap",
                    help="tap: one gesture = one keystroke (menus, discrete actions). "
+                        "repeat: while the gesture is held the key is tapped "
+                        "again every --repeat_ms (press, release, press...). "
                         "hold: the key stays DOWN for as long as the gesture is "
                         "held, and lifts when you relax. Use hold for driving/racing "
                         "games -- they read key state per frame, so a 60ms tap gives "
@@ -1432,6 +1678,9 @@ def main():
                    help="detect and log presses but do NOT send keystrokes. "
                         "Use this while tuning so stray presses do not hit whatever "
                         "window has focus.")
+    ap.add_argument("--repeat_ms", type=int, default=None,
+                   help="repeat mode: time between taps while a gesture is held "
+                        "(default {DEFAULT_REPEAT_MS}, or the saved setting with --setup/--gui)")
     ap.add_argument("--same_button_ms", type=int, default=500,
                    help="same button cannot repeat within this many ms (default 500)")
     ap.add_argument("--allow_hold_repeat", action="store_true",
@@ -1440,18 +1689,87 @@ def main():
                         "return to rest before that button fires again.")
     ap.add_argument("--movement_sustain_ms", type=int, default=120,
                    help="how long accel movement must be sustained for up/down (default 120ms)")
+    ap.add_argument("--setup", action="store_true",
+                   help="show the setup screen first: number of players, keys per "
+                        "gesture, accelerometer on/off, calibrate or reuse. "
+                        "Settings are saved to --config and override "
+                        "--press_mode. This is what launcher option 4 runs.")
+    ap.add_argument("--gui", action="store_true",
+                   help="used by controller_gui.py: run the saved settings in "
+                        "--config with no prompts (bands must already be chosen "
+                        "there), print @@json progress events, and stop when "
+                        "'stop' is written to stdin.")
+    ap.add_argument("--config", default=CONFIG_FILE,
+                   help="settings file used by --setup (default: "
+                        "controller_config.json next to this script)")
     args = ap.parse_args()
-    
+
+    global GUI_MODE
+    GUI_MODE = args.gui
+    # Created early so a "stop" from the window during model loading is not lost.
+    run_flag = threading.Event()
+    run_flag.set()
+    if GUI_MODE:
+        def stdin_watcher():
+            # "stop" (or the window going away, which closes our stdin) ends
+            # the run through the normal cleanup path - keys released, bands
+            # disconnected - which a hard kill would skip.
+            try:
+                for line in sys.stdin:
+                    if line.strip().lower() in ("stop", "q", "quit"):
+                        break
+            except Exception:
+                pass
+            run_flag.clear()
+        threading.Thread(target=stdin_watcher, daemon=True).start()
+
+    # ---- what to run: setup screen, or the classic single-player defaults ----
+    cfg = None
+    repeat_ms = args.repeat_ms
+    if GUI_MODE:
+        cfg = load_config(args.config)
+        press_mode = cfg["press_mode"]
+        repeat_ms = repeat_ms or cfg["repeat_ms"]
+        dry_run = cfg["dry_run"] or args.dry_run
+        players = cfg["player_settings"][:cfg["players"]]
+        for i, p in enumerate(players):
+            if not p.get("address"):
+                raise SystemExit(f"[ERROR] no band chosen for Player {i + 1}. "
+                                 "Scan and pick one in the window.")
+        if len({p["address"] for p in players}) != len(players):
+            raise SystemExit("[ERROR] both players have the same band selected.")
+    elif args.setup:
+        cfg = load_config(args.config)
+        try:
+            cfg = run_setup(cfg, args.config)
+        except (KeyboardInterrupt, EOFError):
+            print("\nCancelled.")
+            return
+        if cfg is None:
+            print("Not started.")
+            return
+        save_config(cfg, args.config)
+        press_mode = cfg["press_mode"]
+        repeat_ms = repeat_ms or cfg["repeat_ms"]
+        dry_run = cfg["dry_run"] or args.dry_run
+        players = cfg["player_settings"][:cfg["players"]]
+    else:
+        # No --setup: exactly the old behaviour - one band, arrow keys,
+        # accelerometer on, calibrate every start.
+        press_mode = args.press_mode
+        dry_run = args.dry_run
+        players = [default_player(0)]
+
     with open(os.path.join(args.model_dir, "meta.json"), encoding="utf-8") as f:
         meta = json.load(f)
-    
+
     window_size = meta["window_size"]
     stride = meta["stride"]
     num_channels = meta["num_channels"]
     classes = meta["classes"]
     mean = np.array(meta["scaler_mean"], dtype=np.float32)
     std = np.array(meta["scaler_std"], dtype=np.float32)
-    
+
     if meta["sampling_rate"] not in SUPPORTED_SAMPLING_RATES:
         raise SystemExit(
             f"[ERROR] meta.json sampling_rate={meta['sampling_rate']} Hz is not supported.\n"
@@ -1459,57 +1777,119 @@ def main():
             f"{SUPPORTED_SAMPLING_RATES} Hz. At any other rate the EMG filters "
             "silently emit zeros and every prediction is meaningless while still "
             "looking confident. Retrain at a supported rate, or add coefficients.")
+    band_channels = DEFAULT_CHANNELS_PER_DEVICE + 3
+    if num_channels != band_channels:
+        raise SystemExit(
+            f"[ERROR] the model expects {num_channels} channels, but one band gives "
+            f"{band_channels} ({DEFAULT_CHANNELS_PER_DEVICE} EMG + 3 accel). Each "
+            "player's band is fed to the model on its own, so retrain the model "
+            "on single-band recordings.")
+
+    # ---- find the bands and give one to each player ----
+    # (the window already scanned and picked them in GUI mode)
+    try:
+        found = [] if GUI_MODE else scan_bands()
+    except Exception as ex:
+        raise SystemExit(f"[ERROR] Bluetooth scan failed: {ex}. Is Bluetooth on?")
+    if not found and not GUI_MODE:
+        raise SystemExit("[ERROR] No NPG-Lite band found. Make sure it is powered "
+                         "on, in range, and not connected to another app.")
+    try:
+        addrs = ([p["address"] for p in players] if GUI_MODE else
+                 assign_bands(found, len(players), [p.get("address") for p in players]))
+    except (KeyboardInterrupt, EOFError):
+        print("\nCancelled.")
+        return
+    for p, addr in zip(players, addrs):
+        p["address"] = addr
+    if cfg is not None:
+        save_config(cfg, args.config)
 
     print(f"[LOAD] Loading model from {args.model_dir}...")
+    emit("stage", text="Loading model...")
     model = keras.models.load_model(os.path.join(args.model_dir, "model.keras"))
-    
-    state = ControllerState(num_channels, window_size, stride, classes, args.confidence_threshold)
-    state.sampling_rate = meta["sampling_rate"]
-    state.debounce_time_ms = args.debounce_ms
-    state.infer_stride = args.infer_stride
-    state.vote_history = deque(maxlen=args.votes)
-    state.movement_sustain_s = args.movement_sustain_ms / 1000.0
-    state.same_button_ms = args.same_button_ms
+    if not run_flag.is_set():
+        print("Stopped before connecting.")
+        return
+
     # Only names the USER typed are hard errors. The built-in defaults are tuned
     # for one particular class set, so a model trained with different classes
     # must not abort startup over a flag that was never passed.
     user_supplied = args.class_thresholds is not None
-    state.class_thresholds = parse_class_thresholds(
+    class_thresholds = parse_class_thresholds(
         args.class_thresholds if user_supplied else DEFAULT_CLASS_THRESHOLDS,
         classes, args.confidence_threshold, strict=user_supplied)
-    state.velocity_frac = args.velocity_frac
-    state.pinch_mode = args.pinch_mode
-    state.pos_enter_frac = args.pos_enter_frac
-    state.pos_exit_frac = args.pos_exit_frac
-    if state.pos_exit_frac >= state.pos_enter_frac:
+    pos_exit_frac = args.pos_exit_frac
+    if pos_exit_frac >= args.pos_enter_frac:
         print("[WARN] pos_exit_frac >= pos_enter_frac disables hysteresis; clamping.")
-        state.pos_exit_frac = state.pos_enter_frac * 0.6
-    state.movement_window_s = args.movement_window_ms / 1000.0
-    state.require_release = not args.allow_hold_repeat
-    state.press_mode = args.press_mode
-    state.hold_votes = max(1, min(args.hold_votes, args.votes_needed))
-    if state.hold_votes != args.hold_votes:
-        print(f"[WARN] hold_votes clamped to {state.hold_votes} "
+        pos_exit_frac = args.pos_enter_frac * 0.6
+    repeat_ms = repeat_ms or DEFAULT_REPEAT_MS
+    # A repeat faster than the key's own hold time would just be one long press.
+    repeat_ms = max(repeat_ms, REPEAT_MS_RANGE[0], args.key_hold_ms + 40)
+    hold_votes = max(1, min(args.hold_votes, args.votes_needed))
+    if hold_votes != args.hold_votes:
+        print(f"[WARN] hold_votes clamped to {hold_votes} "
               f"(must be between 1 and votes_needed={args.votes_needed})")
+
+    armed = threading.Event()
+    states = []
+    for i, p in enumerate(players):
+        state = ControllerState(num_channels, window_size, stride, classes,
+                                args.confidence_threshold, label=f"P{i + 1}",
+                                run_flag=run_flag)
+        state.armed = armed
+        state.address = p["address"]
+        state.use_accel = p["use_accel"]
+        state.calibrate_each_start = p["calibrate"]
+        state.keymap = {a: p["keys"].get(a) for a in ACTION_LABELS}
+        state.sampling_rate = meta["sampling_rate"]
+        state.debounce_time_ms = args.debounce_ms
+        state.infer_stride = args.infer_stride
+        state.vote_history = deque(maxlen=args.votes)
+        state.movement_sustain_s = args.movement_sustain_ms / 1000.0
+        state.same_button_ms = args.same_button_ms
+        state.class_thresholds = dict(class_thresholds)
+        state.velocity_frac = args.velocity_frac
+        state.pinch_mode = args.pinch_mode
+        state.pos_enter_frac = args.pos_enter_frac
+        state.pos_exit_frac = pos_exit_frac
+        state.movement_window_s = args.movement_window_ms / 1000.0
+        state.require_release = not args.allow_hold_repeat
+        if press_mode == "repeat":
+            # Repeat = tap mode whose release gate is off: a held gesture
+            # re-fires every repeat_ms. Relaxing (gesture -> rest) stops it at
+            # once, because the mapping then yields no key.
+            state.require_release = False
+            state.same_button_ms = repeat_ms
+            state.debounce_time_ms = min(args.debounce_ms, repeat_ms)
+        state.press_mode = press_mode
+        state.hold_votes = hold_votes
+        states.append(state)
+    multi = len(states) > 1
 
     latency_ms = 1000.0 * args.infer_stride / meta["sampling_rate"]
     print(f"[CFG] window {window_size} samples "
           f"({1000.0*window_size/meta['sampling_rate']:.0f} ms) | "
           f"inference every {args.infer_stride} samples ({latency_ms:.0f} ms) | "
           f"training stride in meta.json was {stride} -- deliberately NOT reused")
-    
+
     # ---- keyboard backend ----
+    all_keys = sorted({st.keymap[a] for st in states
+                       for a in (ACCEL_ACTIONS if st.use_accel else NO_ACCEL_ACTIONS)
+                       if st.keymap.get(a)})
+    if not all_keys:
+        print("[WARN] no gesture is mapped to a key - nothing will be pressed.")
     print(f"[SYS] {describe_session()}")
     hold_s = max(0.0, args.key_hold_ms / 1000.0)
-    if args.dry_run:
-        key_backend, backend_notes = NullBackend(hold_s), [" (dry run: no keystrokes sent)"]
+    if dry_run:
+        key_backend, backend_notes = NullBackend(hold_s, all_keys), [" (dry run: no keystrokes sent)"]
         key_backend.name = "none (dry run)"
     else:
-        key_backend, backend_notes = build_key_backend(args.key_backend, hold_s)
+        key_backend, backend_notes = build_key_backend(args.key_backend, hold_s, all_keys)
     for n in backend_notes:
         print(n)
     print(f"[KBD] key backend: {key_backend.name} | hold {args.key_hold_ms}ms")
-    if isinstance(key_backend, NullBackend) and not args.dry_run:
+    if isinstance(key_backend, NullBackend) and not dry_run:
         print(" No working injection backend. To enable uinput on Linux:")
         print(" sudo modprobe uinput")
         print(" sudo usermod -aG input $USER # then log out and back in")
@@ -1519,206 +1899,91 @@ def main():
 
     # Bounded queue: a tap now blocks for key_hold_ms, so it must not run on the
     # model thread. Dropping a stale keystroke beats building a backlog.
-    key_queue = queue.Queue(maxsize=4)
+    key_queue = queue.Queue(maxsize=4 * len(states))
 
-    def on_button_press(button):
-        """Runs on the model thread. Must never block -- just enqueue."""
-        try:
-            key_queue.put_nowait(button)
-        except queue.Full:
-            state.dropped_keys += 1
+    def make_button_callback(st):
+        def on_button_press(button):
+            """Runs on the model thread. Must never block -- just enqueue."""
+            try:
+                key_queue.put_nowait((st, button))
+            except queue.Full:
+                st.dropped_keys += 1
+        return on_button_press
+
+    for st in states:
+        st.set_button_callback(make_button_callback(st))
 
     key_thread = threading.Thread(
         target=key_thread_main,
-        args=(state, key_backend, key_queue, args.press_mode,
+        args=(states, key_backend, key_queue, press_mode,
               args.key_watchdog_ms / 1000.0),
         daemon=True)
     key_thread.start()
 
-    state.set_button_callback(on_button_press)
-    
-    # Start BLE thread
-    ble_thread = threading.Thread(target=ble_thread_main, args=(state,), daemon=True)
+    # Start BLE thread (connects every player's band)
+    ble_thread = threading.Thread(target=ble_thread_main, args=(states,), daemon=True)
     ble_thread.start()
-    
+
     # Build traced predictor (compiles the graph now, so the first gesture
-    # is not slowed down by tracing)
+    # is not slowed down by tracing). One model, shared by every player.
     print("[INIT] Tracing inference graph...")
     predictor = FastPredictor(model, mean, std, window_size, num_channels)
     print("[OK] Inference graph ready")
 
-    # Start model thread
-    threading.Thread(target=model_thread_main,
-                    args=(state, predictor, args.confidence_threshold, args.votes_needed),
-                    daemon=True).start()
-    
+    for st in states:
+        threading.Thread(target=model_thread_main,
+                         args=(st, predictor, args.confidence_threshold, args.votes_needed),
+                         daemon=True).start()
+
     print("\n" + "="*60)
-    print("[GAME] GESTURE CONTROLLER")
+    print("[GAME] GESTURE CONTROLLER" + (f" - {len(states)} PLAYERS" if multi else ""))
     print("="*60)
-    print("\nControls:")
-    if args.pinch_mode == "position":
-        print(" PINCH Arm held UP + PINCH -> UP button")
-        print(" PINCH Arm held DOWN + PINCH -> DOWN button")
-        print(" PINCH Arm at REST + PINCH -> nothing")
-    else:
-        print(" PINCH PINCH + Moving UP -> UP button")
-        print(" PINCH PINCH + Moving DOWN -> DOWN button")
-    print(" EMG FLEXION -> LEFT button")
-    print(" EMG EXTENSION -> RIGHT button")
+    for st in states:
+        print(f"\n{st.label} controls" + (f" (band {st.address})" if multi else "") + ":")
+        for a in (ACCEL_ACTIONS if st.use_accel else NO_ACCEL_ACTIONS):
+            print(f"  {ACTION_LABELS[a]:28s} -> {_key_text(st.keymap.get(a))}")
+        if st.use_accel and args.pinch_mode == "position":
+            print(f"  {'Arm at REST + pinch':28s} -> nothing")
+        elif st.use_accel:
+            print("  (velocity mode: the pinch must happen WHILE moving up/down)")
     print()
-    if args.press_mode == "hold":
+    if press_mode == "hold":
         print("[CAR] " + "="*56)
         print("[CAR] PRESS MODE: HOLD -- key stays DOWN while the gesture is held")
-        print(f"[CAR] enter {args.votes_needed}/{args.votes} votes | keep {state.hold_votes}/{args.votes} | "
+        print(f"[CAR] enter {args.votes_needed}/{args.votes} votes | keep {hold_votes}/{args.votes} | "
               f"watchdog {args.key_watchdog_ms}ms")
         print("[CAR] " + "="*56)
+    elif press_mode == "repeat":
+        print("[TIME] " + "="*56)
+        print(f"[TIME] PRESS MODE: REPEAT -- held gesture = a {args.key_hold_ms}ms "
+              f"keystroke every {repeat_ms}ms until you relax")
+        print("[TIME] " + "="*56)
     else:
         print("[TIME] " + "="*56)
         print(f"[TIME] PRESS MODE: TAP -- one gesture = one {args.key_hold_ms}ms keystroke")
-        print(f"[TIME] debounce {state.debounce_time_ms}ms | same button {args.same_button_ms}ms")
-        print("[TIME] For a driving/racing game you want: --press_mode hold")
+        print(f"[TIME] debounce {args.debounce_ms}ms | same button {args.same_button_ms}ms")
+        print("[TIME] For a driving/racing game you want: HOLD mode")
         print("[TIME] " + "="*56)
     print(f"[KEY] vote {args.votes_needed}-of-{args.votes} | thresholds: "
-          + " ".join(f"{c}={state.class_thresholds[c]:.2f}" for c in classes))
-    if args.pinch_mode == "position":
-        print("\n[WARN] Up/Down come from ARM POSITION. Pinch only triggers.")
-    else:
-        print("\n[WARN] IMPORTANT: Up/Down buttons require BOTH pinch AND movement!")
-    if args.pinch_mode != "position":
-        print(" Static pinch alone will NOT trigger up/down buttons.")
-    print("\n" + "="*60)
-    print("\nMOVING Starting calibration sequence automatically...\n")
-    
+          + " ".join(f"{c}={class_thresholds[c]:.2f}" for c in classes))
+    print("\n" + "="*60 + "\n")
+
     try:
-        # Start calibration automatically
-        calibrating = False
-        drift_warned = 0.0
-        
-        waiting_since = time.time()
-        while state.running:
-            # Check if we have accelerometer data
-            if state.current_accel_y == 0:
-                waited = time.time() - waiting_since
-                if waited > ACCEL_WAIT_TIMEOUT_S:
-                    # The BLE thread treats a missing IMU characteristic as
-                    # non-fatal (it warns and keeps streaming EMG), so without
-                    # this timeout the loop printed "Waiting..." forever and the
-                    # only way out was Ctrl+C.
-                    print(f"\r\033[K[ERROR] No accelerometer data after "
-                          f"{ACCEL_WAIT_TIMEOUT_S:.0f}s.")
-                    print(" Up/Down need the IMU, and calibration cannot start "
-                          "without it. Check that:")
-                    print("  - the band is powered on and the firmware exposes the "
-                          "IMU characteristic")
-                    print("  - the earlier '(warning) IMU characteristic not "
-                          "available' line did not appear above")
-                    print(" Flexion/extension (LEFT/RIGHT) do not need the IMU - "
-                          "reflash or use a build with IMU support to get UP/DOWN.")
-                    state.running = False
-                    break
-                print(f"\r[WAIT] Waiting for accelerometer data... "
-                      f"({ACCEL_WAIT_TIMEOUT_S - waited:.0f}s)", end="")
-                time.sleep(1)
-                continue
-            waiting_since = time.time()
-            
-            # If not calibrated, prompt for calibration
-            if not state.calibrated:
-                if not calibrating:
-                    state.start_calibration_sequence()
-                    calibrating = True
-                
-                # Collect calibration samples
-                if state.calibrating:
-                    state.collect_calibration_sample()
-                    
-                    # If calibration just completed
-                    if state.calibrated:
-                        calibrating = False
-                
-                time.sleep(0.05)
-            else:
-                # System is calibrated - show status with movement detection
-                with state.accel_lock:
-                    accel_val = state.current_accel_y
-                
-                # Calculate time since last button press
-                current_time = time.time() * 1000
-                time_since_last = current_time - state.last_gesture_time
-                debounce_remaining = max(0, state.debounce_time_ms - time_since_last)
-                
-                # Read-only. Must NOT be detect_movement(): that used to mutate
-                # the state machine from this thread and cancel the sustain timer.
-                movement = state.get_movement()
-                is_pinch = state.pred_class == "pinch"
-
-                # posture drift: calibrated rest no longer matches how the arm is
-                # actually held, which is exactly what silently armed DOWN before.
-                if (state.nonrest_since is not None
-                        and time.time() - state.nonrest_since > 8.0
-                        and time.time() - drift_warned > 20.0):
-                    drift_warned = time.time()
-                    print(f"\r\033[K[WARN] arm has read {state.pos_state.upper()} for "
-                          "8s+ without returning to REST. Calibrated rest is "
-                          f"{state.rest_mean:.0f}, you are at "
-                          f"{state.accel_smooth:.0f}. Pinch will fire "
-                          f"{state.pos_state.upper()} while idle -- recalibrate.")
-                
-                # Build status string
-                status_parts = [
-                    "HOLD" if args.press_mode == "hold" else "TAP ",
-                    f"{state.pred_class.upper():9s}",
-                    f"raw:{state.raw_class[:4]:4s}",
-                    f"p={state.top_prob:.2f}/{state.active_thr:.2f}",
-                    f"{state.infer_ms:4.0f}ms",
-                    f"acc:{accel_val:8.0f}",
-                    f"pos:{state.pos_state.upper():5s}",
-                    f"v:{state.pos_value:+7.0f}",
-                    f"key:{state.key_ms:4.0f}ms",
-                ]
-                if args.press_mode == "hold":
-                    # Read once: the key thread can set held_button to None
-                    # between the truth test and the .upper() call, which used to
-                    # raise AttributeError and kill this loop.
-                    held_now = state.held_button
-                    status_parts.append(
-                        f"DOWN HOLDING {held_now.upper()}" if held_now
-                        else "---- no key")
-                
-                if state.blocked_button and args.press_mode == "tap":
-                    status_parts.append(f"[HELD] held:{state.blocked_button} (release to re-fire)")
-
-                if debounce_remaining > 0:
-                    status_parts.append(f"[TIME] Debounce: {debounce_remaining/1000:.1f}s")
-                
-                if args.pinch_mode == "position":
-                    if is_pinch and state.pos_state != "rest":
-                        status_parts.append(f"PINCH PINCH @ {state.pos_state.upper()} -> FIRE")
-                    elif is_pinch:
-                        status_parts.append("PINCH PINCH @ REST (no button)")
-                    elif state.pos_state != "rest":
-                        status_parts.append(f"arm {state.pos_state.upper()} (pinch to fire)")
-                    else:
-                        status_parts.append("idle Idle")
-                elif is_pinch and movement:
-                    status_parts.append(f"MOVING Moving {movement.upper()} -> READY")
-                elif is_pinch:
-                    status_parts.append("REST PINCH (move for button)")
-                elif movement:
-                    status_parts.append(f"Moving {movement.upper()} (need pinch)")
-                else:
-                    status_parts.append("idle Idle")
-                
-                # \033[K clears to end of line. Without it, a shorter line leaves
-                # the tail of the previous longer one behind, which is where the
-                # garbled "Idleounce" / "Idle:right (release to re-fire)" came from.
-                print(f"\r{' | '.join(status_parts)}\033[K", end="", flush=True)
-                time.sleep(0.05)
-            
+        if prepare_players(states, cfg, args.config):
+            armed.set()
+            emit("ready")
+            emit("stage", text="Running - gesture control is ON")
+            print("\n[GAME] " + ("All players ready" if multi else "Ready")
+                  + " - gesture control is ON.")
+            if any(st.use_accel for st in states) and args.pinch_mode == "position":
+                print("[NOTE] Hold the arm UP or DOWN, then PINCH. Pinching at REST "
+                      "does nothing.")
+            print("\nPress Ctrl+C to stop\n")
+            status_loop(states, press_mode)
     except KeyboardInterrupt:
         pass
     finally:
-        state.running = False
+        run_flag.clear()
         print("\n\n[STOP] Stopping...")
         # The key thread is a daemon, so its finally: block is NOT guaranteed to
         # run at interpreter exit. Join it, then lift every key anyway -- a key
@@ -1728,19 +1993,194 @@ def main():
         except Exception:
             pass
         release_all(key_backend)
-        # Same reasoning for the BLE thread: state.running = False only ASKS it
-        # to stop. Its teardown (STOP write, stop_notify, GATT disconnect) is
+        # Same reasoning for the BLE thread: clearing the flag only ASKS it to
+        # stop. Its teardown (STOP write, stop_notify, GATT disconnect) is
         # async and takes hundreds of ms, and as a daemon it gets killed the
         # instant main() returns - so without this join the board never receives
         # its STOP, keeps streaming into a dead link, and stays "connected"
         # until its own supervision timeout expires.
-        print("[BLE] Disconnecting device(s)...")
-        ble_thread.join(timeout=BLE_SHUTDOWN_TIMEOUT_S)
+        print("[BLE] Disconnecting band(s)...")
+        ble_thread.join(timeout=BLE_SHUTDOWN_TIMEOUT_S * len(states))
         if ble_thread.is_alive():
-            print(f"[WARN] device did not disconnect cleanly within "
-                  f"{BLE_SHUTDOWN_TIMEOUT_S:.0f}s. If the next run cannot find "
-                  f"it, power-cycle the band.")
+            print("[WARN] band(s) did not disconnect cleanly. If the next run "
+                  "cannot find one, power-cycle it.")
         print("Done.")
+
+
+def prepare_players(states, cfg, cfg_path):
+    """Wait for data, then calibrate (or load a saved calibration for) each
+    player in turn. Returns False if the run should stop."""
+    run = states[0]
+    multi = len(states) > 1
+
+    # Connecting can take a while per band; the BLE thread has its own timeouts.
+    while run.running and any(st.status_msg != "streaming" for st in states):
+        time.sleep(0.1)
+    if not run.running:
+        return False
+
+    need_accel = [st for st in states if st.use_accel]
+    waiting_since = time.time()
+    while run.running and any(st.current_accel_y == 0 for st in need_accel):
+        waited = time.time() - waiting_since
+        if waited > ACCEL_WAIT_TIMEOUT_S:
+            missing = [st.label for st in need_accel if st.current_accel_y == 0]
+            # The BLE thread treats a missing IMU characteristic as non-fatal
+            # (it warns and keeps streaming EMG), so without this timeout the
+            # loop printed "Waiting..." forever and the only way out was Ctrl+C.
+            print(f"\r\033[K[ERROR] No accelerometer data from {', '.join(missing)} "
+                  f"after {ACCEL_WAIT_TIMEOUT_S:.0f}s.")
+            print(" Up/Down need the IMU, and calibration cannot start "
+                  "without it. Check that:")
+            print("  - the band is powered on and the firmware exposes the "
+                  "IMU characteristic")
+            print("  - the earlier '(warning) IMU characteristic not "
+                  "available' line did not appear above")
+            print(" Or turn the accelerometer OFF for that player in the setup "
+                  "screen (pinch then becomes one key).")
+            emit("error", msg=f"No accelerometer data from {', '.join(missing)}. "
+                 "Turn the accelerometer off for that player, or check the band.")
+            run.running = False
+            return False
+        if GUI_MODE:
+            emit("stage", text="Waiting for accelerometer data "
+                 f"({ACCEL_WAIT_TIMEOUT_S - waited:.0f}s)...")
+        else:
+            print(f"\r[WAIT] Waiting for accelerometer data... "
+                  f"({ACCEL_WAIT_TIMEOUT_S - waited:.0f}s)", end="", flush=True)
+        time.sleep(0.25)
+    if not run.running:
+        return False
+
+    for i, st in enumerate(states):
+        if not st.use_accel:
+            st.calibrated = True
+            print(f"[OK] {st.label}: accelerometer off - no calibration needed.")
+            continue
+        saved = cfg["calibrations"].get(st.address) if cfg else None
+        if not getattr(st, "calibrate_each_start", True):
+            if saved:
+                st.apply_calibration(saved["up"], saved["down"], saved["rest"],
+                                     source="saved")
+                continue
+            print(f"\n[NOTE] {st.label}: no saved calibration for this band yet - "
+                  "calibrating now (it will be reused next time).")
+        if multi:
+            other = "PLAYER 2" if i == 0 else "PLAYER 1"
+            print(f"\n>>> PLAYER {i + 1}: your turn to calibrate. "
+                  f"{other}: keep your arm still.")
+        emit("stage", text=f"Calibrating {st.label}"
+             + (f" - {'PLAYER 2' if i == 0 else 'PLAYER 1'} keep still" if multi else ""))
+        st.start_calibration_sequence()
+        while run.running and not st.calibrated:
+            if not st.calibrating:          # incomplete for some reason: redo
+                st.start_calibration_sequence()
+            st.collect_calibration_sample()
+            time.sleep(0.05)
+        if not st.calibrated:
+            return False
+        emit("cal_done", player=st.label)
+        if cfg is not None and st.calib_values:
+            cfg["calibrations"][st.address] = dict(
+                st.calib_values, saved_at=time.strftime("%Y-%m-%d %H:%M"))
+            save_config(cfg, cfg_path)
+    return run.running
+
+
+def describe_action(st):
+    """What the current gesture is doing right now, for the status line."""
+    g = st.pred_class
+    key = st.map_gesture_to_button(g, None)
+    if key:
+        where = f" @ {st.pos_state.upper()}" if g == "pinch" and st.use_accel else ""
+        return f"{g.upper()}{where} -> {key.upper()}"
+    if g == "pinch" and st.use_accel:
+        if st.pinch_mode == "position":
+            return "PINCH @ REST (no key)"
+        return "PINCH (move for key)"
+    if g != "rest":
+        return f"{g.upper()} (no key set)"
+    if st.use_accel and st.pinch_mode == "position" and st.pos_state != "rest":
+        return f"arm {st.pos_state.upper()} (pinch to fire)"
+    movement = st.get_movement() if st.use_accel else None
+    if st.use_accel and st.pinch_mode != "position" and movement:
+        return f"Moving {movement.upper()} (need pinch)"
+    return "Idle"
+
+
+def status_text(st, press_mode, compact):
+    held_now = st.held_button   # read once: the key thread may clear it
+    if compact:
+        parts = [f"{st.label} {st.pred_class.upper():9s} p={st.top_prob:.2f}"]
+        if st.use_accel:
+            parts.append(f"pos:{st.pos_state.upper():5s}")
+        parts.append(describe_action(st))
+        if press_mode == "hold" and held_now:
+            parts.append(f"[{held_now.upper()}]")
+        return " ".join(parts)
+
+    debounce_remaining = max(0, st.debounce_time_ms
+                             - (time.time() * 1000 - st.last_gesture_time))
+    parts = [
+        {"hold": "HOLD", "repeat": "RPT "}.get(press_mode, "TAP "),
+        f"{st.pred_class.upper():9s}",
+        f"raw:{st.raw_class[:4]:4s}",
+        f"p={st.top_prob:.2f}/{st.active_thr:.2f}",
+        f"{st.infer_ms:4.0f}ms",
+    ]
+    if st.use_accel:
+        with st.accel_lock:
+            accel_val = st.current_accel_y
+        parts += [f"acc:{accel_val:8.0f}",
+                  f"pos:{st.pos_state.upper():5s}",
+                  f"v:{st.pos_value:+7.0f}"]
+    parts.append(f"key:{st.key_ms:4.0f}ms")
+    if press_mode == "hold":
+        parts.append(f"DOWN HOLDING {held_now.upper()}" if held_now else "---- no key")
+    elif press_mode == "tap" and st.blocked_button:
+        parts.append(f"[HELD] held:{st.blocked_button} (release to re-fire)")
+    if debounce_remaining > 0 and press_mode == "tap":  # repeat: always counting
+        parts.append(f"[TIME] Debounce: {debounce_remaining/1000:.1f}s")
+    parts.append(describe_action(st))
+    return " | ".join(parts)
+
+
+def status_loop(states, press_mode):
+    run = states[0]
+    compact = len(states) > 1
+    drift_warned = {st.label: 0.0 for st in states}
+    while run.running:
+        now = time.time()
+        for st in states:
+            # posture drift: calibrated rest no longer matches how the arm is
+            # actually held, which is exactly what silently armed DOWN before.
+            if (st.use_accel and st.nonrest_since is not None
+                    and now - st.nonrest_since > 8.0
+                    and now - drift_warned[st.label] > 20.0):
+                drift_warned[st.label] = now
+                print(f"\r\033[K[WARN] {st.label}: arm has read "
+                      f"{st.pos_state.upper()} for 8s+ without returning to REST. "
+                      f"Calibrated rest is {st.rest_mean:.0f}, you are at "
+                      f"{st.accel_smooth:.0f}. Pinch will fire "
+                      f"{st.pos_state.upper()} while idle -- recalibrate.")
+        if GUI_MODE:
+            emit("status", players=[{
+                "label": st.label,
+                "gesture": st.pred_class,
+                "p": round(float(st.top_prob), 3),
+                "thr": round(float(st.active_thr), 3),
+                "pos": st.pos_state if st.use_accel else None,
+                "action": describe_action(st),
+                "held": st.held_button,
+                "infer_ms": round(float(st.infer_ms), 1),
+            } for st in states])
+            time.sleep(0.1)
+            continue
+        line = " || ".join(status_text(st, press_mode, compact) for st in states)
+        # \033[K clears to end of line. Without it, a shorter line leaves
+        # the tail of the previous longer one behind.
+        print(f"\r{line}\033[K", end="", flush=True)
+        time.sleep(0.05)
 
 
 if __name__ == "__main__":
