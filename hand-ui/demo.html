@@ -1,0 +1,113 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Animated hand</title>
+<style>
+body { margin: 0; min-height: 100vh; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 16px;
+       background: #0f1117; color: #e6e8ef; font: 14px -apple-system, "Segoe UI", Roboto, sans-serif; }
+.buttons { display: flex; gap: 8px; }
+button { height: 36px; padding: 0 14px; border-radius: 8px; border: 1px solid #2a2e3c; background: #1d212c; color: #e6e8ef; font: inherit; cursor: pointer; }
+button.on { background: #4fd1c5; color: #0f1117; border-color: #4fd1c5; }
+#label { font-size: 28px; font-weight: 700; letter-spacing: 1px; text-transform: uppercase; color: #4fd1c5; }
+#label.rest { color: #8b90a3; }
+/* Animated hand: poses rest / pinch / extension / flexion. */
+.handSvg { width: 260px; height: 225px; overflow: visible; }
+.handSvg .skin { fill: url(#handSkinGrad); stroke: #8a5a3c; stroke-width: 1.5; }
+.handSvg .nail { fill: #f7ddc0; opacity: .75; }
+.handSvg.glow .skin { stroke: #4fd1c5; }
+.handSvg.glow { filter: drop-shadow(0 0 10px rgba(79,209,197,.35)); }
+
+.wristGroup, .prox, .dist, .thumbBase { transform-box: view-box; transition: transform .4s cubic-bezier(.4,0,.2,1); }
+.wristGroup { transform-origin: 100px 165px; }
+.prox, .dist { transform-origin: 0 0; }
+.thumbBase { transform-origin: 0 0; transform: translate(95px,155px) rotate(45deg); }
+
+/* whole hand bends at the wrist */
+.pose-extension { transform: rotate(-28deg); }
+.pose-flexion { transform: rotate(28deg); }
+
+/* rest: fingers slightly curled */
+.pose-rest .thumbBase { transform: translate(95px,155px) rotate(45deg); }
+.pose-rest .thumb.prox { transform: rotate(10deg); }
+.pose-rest .thumb.dist { transform: rotate(8deg); }
+.pose-rest :is(.index,.middle,.ring,.pinky).prox { transform: rotate(12deg); }
+.pose-rest :is(.index,.middle,.ring,.pinky).dist { transform: rotate(15deg); }
+
+/* extension / flexion: fingers straight */
+.pose-extension .thumbBase, .pose-flexion .thumbBase { transform: translate(95px,155px) rotate(40deg); }
+.pose-extension .thumb.prox, .pose-flexion .thumb.prox { transform: rotate(6deg); }
+.pose-extension .thumb.dist, .pose-flexion .thumb.dist { transform: rotate(4deg); }
+.pose-extension :is(.index,.middle,.ring,.pinky), .pose-flexion :is(.index,.middle,.ring,.pinky) { transform: rotate(0deg); }
+
+/* pinch: thumb meets index */
+.pose-pinch .thumbBase { transform: translate(130px,105px) rotate(40deg); }
+.pose-pinch .thumb.prox { transform: rotate(30deg); }
+.pose-pinch .thumb.dist { transform: rotate(0deg); }
+.pose-pinch .index.prox, .pose-pinch .index.dist { transform: rotate(55deg); }
+.pose-pinch :is(.middle,.ring,.pinky).prox { transform: rotate(16deg); }
+.pose-pinch :is(.middle,.ring,.pinky).dist { transform: rotate(18deg); }
+</style>
+</head>
+<body>
+<!-- No build needed: open this file in a browser. Call setGesture("pinch") etc. -->
+<svg class="handSvg" id="hand" viewBox="0 0 300 260" aria-hidden="true">
+  <defs>
+    <linearGradient id="handSkinGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#f3caa2"/><stop offset="100%" stop-color="#dfa679"/>
+    </linearGradient>
+  </defs>
+  <rect class="skin" x="-40" y="140" width="140" height="50" rx="18"/>
+  <g class="wristGroup pose-rest" id="wrist">
+    <circle class="skin" cx="100" cy="165" r="25"/>
+    <rect class="skin" x="95" y="100" width="120" height="95" rx="28"/>
+    <g class="thumbBase">
+      <g class="prox thumb">
+        <rect class="skin" x="-8.5" y="-46.5" width="17" height="46.5" rx="8.5"/>
+        <g transform="translate(0,-38)">
+          <g class="dist thumb">
+            <rect class="skin" x="-6.6" y="-26" width="13.2" height="32.6" rx="6.6"/>
+            <ellipse class="nail" cx="0" cy="-20" rx="3.7" ry="5.7"/>
+          </g>
+        </g>
+      </g>
+    </g>
+  </g>
+</svg>
+<div id="label" class="rest">rest</div>
+<div class="buttons">
+  <button data-g="rest" class="on">Rest</button>
+  <button data-g="pinch">Pinch</button>
+  <button data-g="extension">Extension</button>
+  <button data-g="flexion">Flexion</button>
+</div>
+<script>
+// [class, x, rotation, proximal length/width, distal length/width, nail y, nail rx/ry]
+const FINGERS = [
+  ["index", 132, -6, 44, 15, 32, 11.7, -26, 3.3, 7],
+  ["middle", 157, 0, 54, 16, 38, 12.5, -31, 3.5, 8.4],
+  ["ring", 182, 6, 46, 15, 34, 11.7, -27, 3.3, 7.4],
+  ["pinky", 203, 14, 34, 13, 26, 10.1, -20, 2.8, 5.7],
+];
+const wrist = document.getElementById("wrist");
+for (const [cls, x, rot, pl, pw, dl, dw, ny, nrx, nry] of FINGERS) {
+  wrist.insertAdjacentHTML("beforeend",
+    `<g transform="translate(${x},100) rotate(${rot})"><g class="prox ${cls}">` +
+    `<rect class="skin" x="${-pw / 2}" y="${-pl - pw / 2}" width="${pw}" height="${pl + pw / 2}" rx="${pw / 2}"/>` +
+    `<g transform="translate(0,${-pl})"><g class="dist ${cls}">` +
+    `<rect class="skin" x="${-dw / 2}" y="${-dl}" width="${dw}" height="${dl + dw / 2}" rx="${dw / 2}"/>` +
+    `<ellipse class="nail" cx="0" cy="${ny}" rx="${nrx}" ry="${nry}"/></g></g></g></g>`);
+}
+const POSES = ["rest", "pinch", "extension", "flexion"];
+function setGesture(g) {
+  const pose = POSES.includes(g) ? g : "rest";
+  wrist.setAttribute("class", "wristGroup pose-" + pose);
+  document.getElementById("hand").classList.toggle("glow", pose !== "rest");
+  const label = document.getElementById("label");
+  label.textContent = pose; label.className = pose === "rest" ? "rest" : "";
+  document.querySelectorAll("button").forEach((b) => b.classList.toggle("on", b.dataset.g === pose));
+}
+document.querySelectorAll("button").forEach((b) => b.onclick = () => setGesture(b.dataset.g));
+</script>
+</body>
+</html>

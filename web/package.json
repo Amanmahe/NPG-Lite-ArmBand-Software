@@ -1,0 +1,28 @@
+{
+  "name": "npg-armband-next",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "copy-bridge": "node scripts/copy-bridge.mjs",
+    "predev": "node scripts/copy-bridge.mjs",
+    "dev": "next dev -p 3000",
+    "prebuild": "node scripts/copy-bridge.mjs",
+    "build": "next build",
+    "start": "npx serve@14 out -l 3000",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@fontsource-variable/dm-sans": "^5.3.1",
+    "@fontsource-variable/fraunces": "^5.3.2",
+    "next": "16.5.2",
+    "react": "19.3.1",
+    "react-dom": "19.3.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22",
+    "@types/react": "^19",
+    "@types/react-dom": "^19",
+    "@types/web-bluetooth": "^0.0.21",
+    "typescript": "^5"
+  }
+}

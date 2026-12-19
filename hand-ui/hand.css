@@ -1,0 +1,36 @@
+/* Animated hand: poses rest / pinch / extension / flexion. */
+.handSvg { width: 260px; height: 225px; overflow: visible; }
+.handSvg .skin { fill: url(#handSkinGrad); stroke: #8a5a3c; stroke-width: 1.5; }
+.handSvg .nail { fill: #f7ddc0; opacity: .75; }
+.handSvg.glow .skin { stroke: #4fd1c5; }
+.handSvg.glow { filter: drop-shadow(0 0 10px rgba(79,209,197,.35)); }
+
+.wristGroup, .prox, .dist, .thumbBase { transform-box: view-box; transition: transform .4s cubic-bezier(.4,0,.2,1); }
+.wristGroup { transform-origin: 100px 165px; }
+.prox, .dist { transform-origin: 0 0; }
+.thumbBase { transform-origin: 0 0; transform: translate(95px,155px) rotate(45deg); }
+
+/* whole hand bends at the wrist */
+.pose-extension { transform: rotate(-28deg); }
+.pose-flexion { transform: rotate(28deg); }
+
+/* rest: fingers slightly curled */
+.pose-rest .thumbBase { transform: translate(95px,155px) rotate(45deg); }
+.pose-rest .thumb.prox { transform: rotate(10deg); }
+.pose-rest .thumb.dist { transform: rotate(8deg); }
+.pose-rest :is(.index,.middle,.ring,.pinky).prox { transform: rotate(12deg); }
+.pose-rest :is(.index,.middle,.ring,.pinky).dist { transform: rotate(15deg); }
+
+/* extension / flexion: fingers straight */
+.pose-extension .thumbBase, .pose-flexion .thumbBase { transform: translate(95px,155px) rotate(40deg); }
+.pose-extension .thumb.prox, .pose-flexion .thumb.prox { transform: rotate(6deg); }
+.pose-extension .thumb.dist, .pose-flexion .thumb.dist { transform: rotate(4deg); }
+.pose-extension :is(.index,.middle,.ring,.pinky), .pose-flexion :is(.index,.middle,.ring,.pinky) { transform: rotate(0deg); }
+
+/* pinch: thumb meets index */
+.pose-pinch .thumbBase { transform: translate(130px,105px) rotate(40deg); }
+.pose-pinch .thumb.prox { transform: rotate(30deg); }
+.pose-pinch .thumb.dist { transform: rotate(0deg); }
+.pose-pinch .index.prox, .pose-pinch .index.dist { transform: rotate(55deg); }
+.pose-pinch :is(.middle,.ring,.pinky).prox { transform: rotate(16deg); }
+.pose-pinch :is(.middle,.ring,.pinky).dist { transform: rotate(18deg); }

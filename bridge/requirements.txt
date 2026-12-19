@@ -1,0 +1,3 @@
+websockets>=12
+pynput>=1.7.6
+evdev>=1.6; sys_platform == "linux"

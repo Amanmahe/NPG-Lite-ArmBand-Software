@@ -1,0 +1,119 @@
+{
+  "arch": "cnn_lstm",
+  "window_size": 250,
+  "stride": 125,
+  "num_channels": 6,
+  "channel_columns": [
+    "ch1",
+    "ch2",
+    "ch3",
+    "accel_x",
+    "accel_y",
+    "accel_z"
+  ],
+  "sampling_rate": 500,
+  "classes": [
+    "extension",
+    "flexion",
+    "pinch",
+    "rest"
+  ],
+  "scaler_mean": [
+    -0.00667588273063302,
+    -0.001461279229260981,
+    0.0009992908453568816,
+    1395.18798828125,
+    -7446.1279296875,
+    12990.3388671875
+  ],
+  "scaler_std": [
+    89.33267974853516,
+    80.39280700683594,
+    21.29945182800293,
+    3800.700927734375,
+    2930.87060546875,
+    1697.866943359375
+  ],
+  "used_beep_marker": true,
+  "files_without_beep_marker": [],
+  "subjects": [
+    "AM",
+    "DK",
+    "RD",
+    "RP",
+    "SK",
+    "reshambhai"
+  ],
+  "excluded_sessions": [],
+  "train_accuracy": 0.9975154995918274,
+  "train_loss": 0.01068438496440649,
+  "val_accuracy": 0.9930475354194641,
+  "val_loss": 0.04622932896018028,
+  "test_accuracy": 0.9849362969398499,
+  "test_loss": 0.0683017373085022,
+  "test_classification_report": {
+    "extension": {
+      "precision": 0.9705882352941176,
+      "recall": 0.9635036496350365,
+      "f1-score": 0.967032967032967,
+      "support": 137.0
+    },
+    "flexion": {
+      "precision": 1.0,
+      "recall": 0.9745222929936306,
+      "f1-score": 0.9870967741935484,
+      "support": 157.0
+    },
+    "pinch": {
+      "precision": 0.9558011049723757,
+      "recall": 0.9774011299435028,
+      "f1-score": 0.9664804469273743,
+      "support": 177.0
+    },
+    "rest": {
+      "precision": 0.9974554707379135,
+      "recall": 1.0,
+      "f1-score": 0.9987261146496815,
+      "support": 392.0
+    },
+    "accuracy": 0.984936268829664,
+    "macro avg": {
+      "precision": 0.9809612027511018,
+      "recall": 0.9788567681430425,
+      "f1-score": 0.9798340757008928,
+      "support": 863.0
+    },
+    "weighted avg": {
+      "precision": 0.9851099980818849,
+      "recall": 0.984936268829664,
+      "f1-score": 0.9849656849139329,
+      "support": 863.0
+    }
+  },
+  "test_confusion_matrix": [
+    [
+      132,
+      0,
+      4,
+      1
+    ],
+    [
+      0,
+      153,
+      4,
+      0
+    ],
+    [
+      4,
+      0,
+      173,
+      0
+    ],
+    [
+      0,
+      0,
+      0,
+      392
+    ]
+  ]
+}
